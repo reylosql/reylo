@@ -48,10 +48,10 @@ type Beat = {
 
 /* ── The hero ───────────────────────────────────────────────────────────── */
 
-/** A call, and under it the type of `author`, which starts `at` characters in, as an editor shows it on hover. */
+/** A window of a call, and under it the type of `author`, which starts `at` characters in, as an editor shows it on hover. */
 function HeroCall({ call, type, at }: { call: Line[]; type: Line[]; at: number }) {
   return (
-    <div className="rh-hero-call" style={{ '--rh-at': at } as CSSProperties}>
+    <div className="ml-win rh-hero-call" style={{ '--rh-at': at } as CSSProperties}>
       <pre className="rh-code">
         <Code lines={call} />
       </pre>
@@ -63,54 +63,53 @@ function HeroCall({ call, type, at }: { call: Line[]; type: Line[]; at: number }
 }
 
 /**
- * One window whose bar is the language tabs. Both languages keep their place in it, so it is as tall
- * as the taller, and choosing one changes the code and moves nothing. TypeScript imports
- * get_author.sql, which hangs over the window's lower corner; Rust's statement is in the macro.
- * `phone` breaks each at one more place, so that a phone shows it at a size to read.
+ * Each language's window, as tall as its code and the type under it, and over them one bar of tabs.
+ * TypeScript imports get_author.sql, a window of its own over the corner of the first; Rust's
+ * statement is in the macro. Both languages keep their place, so choosing one moves neither the tabs
+ * nor the page. `phone` breaks each at one more place, so that a phone shows it at a size to read.
  */
 function HeroCode({ phone = false }: { phone?: boolean }) {
   const { type, rsType } = data.hero;
   const { sql, ts, rs } = phone ? data.hero.narrow : data.hero.wide;
   return (
     <div className="rh-hero-code">
-      <div className="ml-win rh-hero-win">
-        <Languages
-          stack
-          bar={
-            ONE_LANGUAGE ? (
-              <div className="ml-bar">
-                <FileIcon />
-                main.ts
-              </div>
-            ) : (
-              <BaseTabsList className="rh-hero-tabs" aria-label="Language">
-                {LANGUAGES.map((language) => (
-                  <BaseTabsTrigger key={language} value={language}>
-                    {language}
-                  </BaseTabsTrigger>
-                ))}
-              </BaseTabsList>
-            )
-          }
-          panels={{
-            TypeScript: (
-              <>
-                <HeroCall call={ts} type={type} at={'const '.length} />
-                <div className="ml-win rh-hero-sql">
-                  <div className="ml-bar">
-                    <FileIcon />
-                    get_author.sql
-                  </div>
-                  <pre className="rh-code">
-                    <Code lines={sql} tables={data.intro.tables} />
-                  </pre>
+      <Languages
+        className="rh-hero-windows"
+        stack
+        bar={
+          ONE_LANGUAGE ? (
+            <div className="ml-bar">
+              <FileIcon />
+              main.ts
+            </div>
+          ) : (
+            <BaseTabsList className="rh-hero-tabs" aria-label="Language">
+              {LANGUAGES.map((language) => (
+                <BaseTabsTrigger key={language} value={language}>
+                  {language}
+                </BaseTabsTrigger>
+              ))}
+            </BaseTabsList>
+          )
+        }
+        panels={{
+          TypeScript: (
+            <div>
+              <HeroCall call={ts} type={type} at={'const '.length} />
+              <div className="ml-win rh-hero-sql">
+                <div className="ml-bar">
+                  <FileIcon />
+                  get_author.sql
                 </div>
-              </>
-            ),
-            Rust: <HeroCall call={rs} type={rsType} at={'let '.length} />,
-          }}
-        />
-      </div>
+                <pre className="rh-code">
+                  <Code lines={sql} tables={data.intro.tables} />
+                </pre>
+              </div>
+            </div>
+          ),
+          Rust: <HeroCall call={rs} type={rsType} at={'let '.length} />,
+        }}
+      />
     </div>
   );
 }

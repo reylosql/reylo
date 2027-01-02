@@ -32,19 +32,22 @@ var formatChecks = map[string][2]string{
 	"uuid": {"reyloIsUUID", "uuid"}, "email": {"reyloIsEmail", "email"}, "uri": {"reyloIsURI", "uri"}, "hostname": {"reyloIsHostname", "hostname"},
 }
 
+// resultFile is the Go file a package's reylo.go takes what reads ClickHouse's types from.
+//
+//go:embed results/types.go
+var resultFile []byte
+
 // checkNames are the names those files declare, which no type of a statement takes.
 var checkNames []string
 
 func init() {
 	needs := map[string][]string{"email": {"checks/addresses"}, "uri": {"checks/addresses"}}
-	entries, _ := checkFiles.ReadDir("checks")
-	for _, e := range entries {
-		src, _ := checkFiles.ReadFile(path.Join("checks", e.Name()))
-		f, err := parser.ParseFile(token.NewFileSet(), e.Name(), src, parser.SkipObjectResolution)
+	add := func(name string, src []byte, needs []string) {
+		f, err := parser.ParseFile(token.NewFileSet(), name, src, parser.SkipObjectResolution)
 		if err != nil {
 			panic(err)
 		}
-		h := helper{needs: needs[strings.TrimSuffix(e.Name(), ".go")]}
+		h := helper{needs: needs}
 		start := int(f.Name.End())
 		for _, d := range f.Decls {
 			if d, ok := d.(*ast.GenDecl); ok && d.Tok == token.IMPORT {
@@ -57,8 +60,15 @@ func init() {
 		}
 		checkNames = append(checkNames, declared(f)...)
 		h.src = strings.TrimLeft(string(src[start-1:]), "\n")
-		helpers["checks/"+strings.TrimSuffix(e.Name(), ".go")] = h
+		helpers[name] = h
 	}
+	entries, _ := checkFiles.ReadDir("checks")
+	for _, e := range entries {
+		src, _ := checkFiles.ReadFile(path.Join("checks", e.Name()))
+		name := strings.TrimSuffix(e.Name(), ".go")
+		add("checks/"+name, src, needs[name])
+	}
+	add("reyloCHShape", resultFile, nil)
 }
 
 // declared is each name a file declares, a method's aside.

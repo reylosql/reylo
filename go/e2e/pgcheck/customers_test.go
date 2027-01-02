@@ -271,7 +271,7 @@ func TestChangedComposite(t *testing.T) {
 		if _, err := tx.Exec(ctx, "alter type geo drop attribute alt cascade; alter type geo drop attribute lat cascade; alter type geo add attribute latitude double precision cascade; discard plans"); err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []string{"", "a value of public.geo has the fields (lng, latitude) here, where (lat, lng) were expected: run reylo generate again"} {
+		for _, want := range []string{"", "a value of public.geo has the fields (lng, latitude) here, where (lat, lng) were expected: run reylo generate:go again"} {
 			if r, err := get.Run(ctx, tx); err == nil || !strings.Contains(err.Error(), want) {
 				t.Errorf("read %+v, error %v", r, err)
 			}
@@ -372,7 +372,7 @@ func TestDocumentSettings(t *testing.T) {
 		r, err := pgdb.JSONValuesQuery{Label: `{"admin":true}`, ID: id}.Run(ctx, conn)
 		switch {
 		case strings.HasPrefix(set, "intervalstyle") && !strings.HasSuffix(set, "'postgres'"):
-			if err == nil || !strings.Contains(err.Error(), `key "iv": reylo: the interval "`) || !strings.Contains(err.Error(), "intervalstyle") {
+			if err == nil || !strings.Contains(err.Error(), `key "iv": the interval "`) || !strings.Contains(err.Error(), "intervalstyle") {
 				t.Errorf("with %s: %v %v", set, r, err)
 			}
 		case err != nil || string(r.Doc.B) != "\x00\xff\\a" || r.Doc.Iv != (pgtype.Interval{Days: 1, Microseconds: 2 * 3600e6, Valid: true}):

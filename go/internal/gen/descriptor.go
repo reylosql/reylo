@@ -165,6 +165,8 @@ type Type struct {
 	Scale        int         `json:"max_scale"`
 	MantissaBits int         `json:"mantissa_bits"`
 	Tick         string      `json:"tick"` // a time's smallest step, in seconds: 1, or 1/1000
+	Min          string      `json:"min"`  // a time's first value and its last, as ISO 8601
+	Max          string      `json:"max"`
 	Infinity     bool        `json:"infinity"`
 	NaN          bool        `json:"nan"`
 	Distinct     bool        `json:"distinct"`
@@ -177,7 +179,9 @@ type Type struct {
 	Subtype      *Type       `json:"-"`    // a range's: the type of its bounds
 	Fields       []Slot      `json:"fields"`
 	Values       []EnumValue `json:"values"`
-	Members      []*Type     `json:"members"` // a union's
+	Members      []*Type     `json:"members"`  // a union's
+	Elements     []Slot      `json:"elements"` // a tuple's, which have no names
+	Format       string      `json:"format"`   // a string's, as ipv4
 	// A JSON value's that the statement didn't build: the JSON Schema every value satisfies. Without
 	// one, any JSON.
 	Schema json.RawMessage `json:"schema"`

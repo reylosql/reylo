@@ -300,7 +300,7 @@ func TestRowOrderMigrated(t *testing.T) {
 	// A value whose field was renamed is refused until it has its name again.
 	change("alter type geo rename attribute lng to lon")
 	conn = open()
-	const renamed = "where (lat, lng) were expected: run reylo generate again"
+	const renamed = "where (lat, lng) were expected: run reylo generate:go again"
 	check("read a field renamed", row(), renamed)
 	check("read it again", row(), renamed)
 	moves := pgdb.MoveCustomersQuery{Moves: []pgdb.MoveCustomersMove{{ID: id, Home: pgdb.Address{At: &pgdb.Geo{Lng: ptr(9.0)}}}}}

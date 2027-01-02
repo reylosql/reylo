@@ -486,14 +486,15 @@
 }
 
 .rh-import-ts > .rh-code {
-  padding-bottom: 9.5rem;
+  padding-bottom: 0;
 }
 
-/* Under `author`, on the last line: clean neutral 0px hover popover matching the 0px editor frame. */
+/* Under `author`, on the last line: clean neutral 0px hover popover matching the 0px editor frame.
+   It takes its place in the window, which so ends just under it, however long the code or the type. */
 .rh-hover {
-  position: absolute;
-  top: calc(2.375rem + 1.25rem + 5 * var(--rh-lh) + 4px);
-  left: calc(1.5rem + 6ch - 0.875rem - 1px);
+  position: relative;
+  width: max-content;
+  margin: 4px 0 1.25rem calc(1.5rem + 6ch - 0.875rem - 1px);
   font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
   border: 1px solid var(--ml-win-pop-border);
   border-radius: 0;
@@ -576,11 +577,13 @@
 /* The misspelled statement: the misspelling under a red wave, and under its line the error, as an
    editor's hover shows it. */
 .rh-error {
-  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
 }
 
-.rh-error > .rh-code {
-  padding-bottom: 5.5rem;
+/* The error lies over the lines after its own, in their cell, so the window is as tall as the lower of the two. */
+.rh-error > :is(.rh-code, .rh-diag) {
+  grid-area: 2 / 1;
 }
 
 .rh-squiggle {
@@ -595,10 +598,9 @@
 
 /* Under the error's line, a character in from where the misspelling starts. */
 .rh-diag {
-  position: absolute;
-  top: calc(2.375rem + 1.25rem + (var(--rh-at) + 1) * var(--rh-lh) + 6px);
-  left: calc(1.5rem + var(--rh-col) * 1ch - 0.875rem);
-  max-width: calc(100% - 2rem);
+  z-index: 1;
+  place-self: start;
+  margin: calc(1.25rem + (var(--rh-at) + 1) * var(--rh-lh) + 6px) 1rem 1.25rem calc(1.5rem + var(--rh-col) * 1ch - 0.875rem);
   padding: 0.5rem 0.875rem;
   border: 1px solid var(--ml-win-pop-border);
   border-radius: 0;
@@ -613,7 +615,7 @@
 }
 
 /* The agent's edit: get_author.sql as a diff, wide enough for its longest line, over main.ts and the
-   type of `author`, a line longer than the hero's, the added line on green. */
+   type of `author`, the added line on green. */
 .rh-agent .ml-editor {
   width: 88%;
 }
@@ -621,10 +623,6 @@
 .rh-agent .ml-code {
   padding-bottom: 2.25rem;
   font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
-}
-
-.rh-agent .rh-import-ts > .rh-code {
-  padding-bottom: calc(9.5rem + var(--rh-lh));
 }
 
 .rh-tline {
@@ -982,16 +980,11 @@
   }
 
   .rh-import .rh-import-ts > .rh-code {
-    padding-bottom: 8.5rem;
-  }
-
-  .rh-agent .rh-import-ts > .rh-code {
-    padding-bottom: calc(8.5rem + var(--rh-lh));
+    padding-bottom: 0;
   }
 
   .rh-import .rh-hover {
-    top: calc(2.375rem + 0.875rem + 5 * var(--rh-lh) + 4px);
-    left: 0.75rem;
+    margin: 4px 0 0.875rem 0.75rem;
   }
 
   .rh-drivers .ml-stack > pre {

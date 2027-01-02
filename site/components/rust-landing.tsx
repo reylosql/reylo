@@ -78,9 +78,9 @@ function Hero() {
  */
 function HeroMain() {
   const { rs, completion } = data.intro;
-  const style = { '--rl-line': rs.length, '--rl-col': completion.at, '--rl-rows': completion.items.length } as CSSProperties;
+  const style = { '--rl-col': completion.at } as CSSProperties;
   return (
-    <div className="ml-win rl-hero-win" style={style}>
+    <div className="ml-win" style={style}>
       <Bar file="src/main.rs" />
       <pre className="rl-code rl-hero-code">
         <Code lines={rs} />

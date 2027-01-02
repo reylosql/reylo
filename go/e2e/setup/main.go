@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "github.com/microsoft/go-mssqldb"
@@ -68,6 +69,22 @@ func main() {
 		u = fresh(name, "")
 		run(ctx, open("sqlserver", dsn.SQLServer(u)), schema("sqlserver"))
 		fmt.Printf("SQLSERVER_URL=%q\n", u)
+	}
+	if u := os.Getenv("REYLO_TEST_CLICKHOUSE"); u != "" {
+		exec := func(u string, statements ...string) {
+			db, err := clickhouse.Open(dsn.ClickHouse(u, ""))
+			check(err)
+			for _, s := range statements {
+				if strings.TrimSpace(s) != "" {
+					check(db.Exec(ctx, s))
+				}
+			}
+			check(db.Close())
+		}
+		exec(with(u, "/default"), "drop database if exists "+name, "create database "+name)
+		u = "clickhouse+" + strings.TrimPrefix(with(u, "/"+name), "clickhouse+")
+		exec(u, strings.Split(schema("clickhouse"), ";")...)
+		fmt.Printf("CLICKHOUSE_URL=%q\n", u)
 	}
 	path, err := filepath.Abs("e2e.sqlite")
 	check(err)

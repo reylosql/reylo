@@ -1,0 +1,1 @@
+select {area:Polygon} as area, {areas:MultiPolygon} as areas, {edge:Ring} as edge, {pairs:Array(Tuple(UInt8, Nullable(String)))} as pairs, {named:Array(Array(Tuple(a UInt8, `b c` Tuple(d Date, e Array(Decimal(9, 2))))))} as named, {days:Array(Nullable(Date))} as days, {maps:Map(UInt8, Array(Nullable(IPv4)))} as maps, {wide:Array(Int256)} as wide

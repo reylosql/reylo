@@ -337,7 +337,7 @@ A parameter accepts the same values `.run()` returns for its type. It's bound as
 | `binary`, `varbinary` | `Uint8Array` |
 | `uniqueidentifier`, `date`, `time`, `datetime2`, `datetimeoffset` | `string` |
 
-A `varchar` parameter takes the characters in the database's code page. With any other, such as `李` in a Latin1 database, `.run()` throws. Keep such text in an `nvarchar` column. For a `_UTF8` column, cast the parameter, as in `cast(@name as nvarchar(max))`.
+A `varchar` parameter takes the characters in the database's code page. With any other, such as `李` in a Latin1 database, `.run()` throws. Keep such text in an `nvarchar` column. For a `_UTF8` column, cast the parameter, as in `cast(@name as nvarchar(max))`. Cast it too for a column with a collation of its own. SQL Server turns a character that column can't hold into another, such as `€` into `?`, and `=` then finds the wrong row.
 
 A decimal is compared as it is, so `9.994` doesn't match the `9.99` in a `decimal(12, 2)` column. When you write it, the column rounds it. A JavaScript number can't carry every digit of some values, such as `1.4000000000000001`. Until tedious releases `decimalAsString`, `=` still rounds such a value first, and a range throws.
 
@@ -345,7 +345,9 @@ A decimal parameter that you multiply or divide by, as in `total * @rate`, is bo
 
 Some SQL needs those digits written down. In `isnull(case when vip = 1 then @rate end, rate) * total`, the `rate` column takes the parameter's type. In `concat('$', total * @rate)`, the text takes its length. Reylo refuses both until you cast the parameter, as in `@rate::decimal(9, 4)`. A whole number needs its cast there too, as in `isnull(case when vip = 1 then @count::int end, qty) * 2`, since SQL Server can take any parameter beside an `int` for one.
 
-A `sum` already has 38 digits, the most SQL Server keeps. So `sum(total) * @rate` is cut to 6 decimals. Multiply each row instead, with the parameter cast: `sum(total * @rate::decimal(9, 4))`. Without the cast, SQL Server calls it a `float` there, and adds up floats. The same goes for `round(fee * @rate, 2)` where `fee` is a `smallmoney`.
+A `sum` already has 38 digits, the most SQL Server keeps. So `sum(total) * @rate` is cut to 6 decimals. Multiply each row instead: `sum(total * @rate)`.
+
+Cast the parameter where `round` is around the sum: `round(sum(total * @rate::decimal(9, 4)), 2)`. SQL Server calls it a `float` there, which can round a cent wrong. The same goes for a product a `with` names and the query rounds, and for `round(fee * @rate, 2)` where `fee` is a `smallmoney`.
 
 ### Casts
 

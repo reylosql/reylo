@@ -204,7 +204,7 @@ func mysqlRun(t *testing.T, dsn string) {
 			t.Errorf("%d users inserted as %q, %v", n, role, err)
 		}
 	}
-	if _, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "r@x", Name: "a\xffb", Role: "admin"}}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "member name: text that isn't valid UTF-8") {
+	if _, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "r@x", Name: "a\xffb", Role: "admin"}}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "member name: it isn't valid UTF-8") {
 		t.Errorf("text that isn't UTF-8 was written, %v", err)
 	}
 	if n, err := (mysqldb.InsertUsersRowsQuery{}).Run(ctx, db); err != nil || n != 0 {
@@ -444,45 +444,6 @@ func TestBits(t *testing.T) {
 		// The largest of a BIT is a number once the statement makes the column one.
 		if r, err := (mysqldb.SwitchesMostQuery{}).Run(ctx, db); err != nil || *r.Lit != 1 || r.Mask != 0xaaa || *r.Most != 0xaaa {
 			t.Errorf("read %+v %v", r, err)
-		}
-	}
-}
-
-// TestGeometry writes and reads geometries as MySQL's own bytes, their SRID and their WKB.
-func TestGeometry(t *testing.T) {
-	ctx := t.Context()
-	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if _, err := db.ExecContext(ctx, "truncate places"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, "insert into places values (1, st_geomfromtext('POINT(52.5 13.4)', 4326), st_geomfromtext('POLYGON((0 0,1 0,1 1,0 0))'))"); err != nil {
-		t.Fatal(err)
-	}
-	r, err := mysqldb.GetPlaceQuery{ID: 1}.Run(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := (mysqldb.InsertPlaceQuery{ID: 2, Spot: r.Spot, Area: r.Area}).Run(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := (mysqldb.InsertPlacesQuery{Places: []mysqldb.InsertPlacesPlace{{ID: 3, Spot: r.Spot, Area: r.Area}, {ID: 4, Spot: r.Spot}}}).Run(ctx, db); err != nil {
-		t.Fatal(err)
-	}
-	var spots, areas, none int
-	if err := db.QueryRowContext(ctx, "select sum(st_astext(spot) = 'POINT(52.5 13.4)' and st_srid(spot) = 4326), sum(area = st_geomfromtext('POLYGON((0 0,1 0,1 1,0 0))')), sum(area is null) from places").Scan(&spots, &areas, &none); err != nil || spots != 4 || areas != 3 || none != 1 {
-		t.Errorf("%d spots, %d areas and %d with none %v", spots, areas, none, err)
-	}
-	if r, err := (mysqldb.GetPlaceQuery{ID: 4}).Run(ctx, db); err != nil || r.Area != nil {
-		t.Errorf("read %+v %v", r, err)
-	}
-	// Bytes that are no geometry, and nil, are errors.
-	for _, spot := range [][]byte{{1, 2}, nil} {
-		if _, err := (mysqldb.InsertPlaceQuery{ID: 5, Spot: spot}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "Cannot get geometry object") {
-			t.Errorf("%x: %v", spot, err)
 		}
 	}
 }

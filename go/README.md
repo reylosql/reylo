@@ -7,7 +7,7 @@ select id, email, name, bio, role, created_at from users where id = :id
 ```
 
 ```go
-//go:generate go tool reylo generate go-pgx
+//go:generate go tool reylo generate:go
 
 user, err := db.GetUserQuery{ID: 1}.Run(ctx, pool) // *db.GetUserRow, nil when there's no row
 ```
@@ -18,14 +18,17 @@ user, err := db.GetUserQuery{ID: 1}.Run(ctx, pool) // *db.GetUserRow, nil when t
 go get -tool github.com/reylosql/reylo/go/cmd/reylo
 ```
 
-Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...` and `go mod tidy`, which adds what the generated code imports: pgx for `go-pgx`, and github.com/google/uuid where a statement reads a UUID. The command downloads the `reylo` engine of its own version once, checks it against the release's SHA-256 sums, and caches it. `REYLO_ENGINE_PATH` names another binary.
+Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...` and `go mod tidy`, which adds what the generated code imports, as pgx for Postgres, and github.com/google/uuid where a statement reads a UUID. The command downloads the `reylo` engine of its own version once, checks it against the release's SHA-256 sums, and caches it. `REYLO_ENGINE_PATH` names another binary.
 
 The database is `--url`, else the project file's `direct_url`, else `DATABASE_URL`. The nearest `.reylo.yaml` at or above the `.sql` file is the one read, so queries on two databases go in two folders with a `.reylo.yaml` each. The `.env.local` and `.env` beside it are read too, or those beside `go.mod` where there is no project file.
 
-| Generator | Databases | Runs on |
-| --- | --- | --- |
-| `go-pgx` | Postgres | pgx v5.7 or later: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
-| `go-sql` | MySQL, SQLite, SQL Server | `database/sql`: a `*sql.DB`, a `*sql.Tx` or a `*sql.Conn` |
+The database decides which driver the code runs on:
+
+| Database | Runs on |
+| --- | --- |
+| Postgres | pgx v5.7 or later: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
+| MySQL, SQLite, SQL Server | `database/sql`: a `*sql.DB`, a `*sql.Tx` or a `*sql.Conn` |
+| ClickHouse | clickhouse-go v2's own interface: what `clickhouse.Open` returns |
 
 ## What it writes
 
@@ -40,9 +43,9 @@ Beside each `get_user.sql`, a `get_user.sql.go` with:
 | Exactly one row | `(GetUserRow, error)` |
 | At most one row | `(*GetUserRow, error)`, nil when there's none |
 | Any number of rows | `([]GetUserRow, error)`, and `All`, an `iter.Seq2` that streams them |
-| No rows | `(int64, error)`, the rows it changed |
+| No rows | `(int64, error)`, the rows it changed; `error` alone on ClickHouse, which reports no count |
 
-- With `go-pgx`, `Queue`, which adds the statement to a `*pgx.Batch` and returns its typed result once the batch's results are closed.
+- On Postgres, `Queue`, which adds the statement to a `*pgx.Batch` and returns its typed result once the batch's results are closed.
 
 And one `reylo.go` per package: `DBTX`, the enums and composite types the package's statements use, and what their code shares.
 
@@ -61,7 +64,17 @@ A package is written whole, so a path to one `.sql` file writes its whole direct
 - **A `.sql` file whose name starts with `_` or `.`** is passed over, as Go passes over such a `.go` file.
 - **A `.sql` file named for a system**, such as `maintenance_windows.sql`, is written to `maintenance_windows_.sql.go`. Go would build `maintenance_windows.sql.go` on Windows alone.
 - **A `.sql.go` whose `.sql` file is gone** is removed on the next run, and `reylo.go` once they all are.
-- **A file `reylo generate` didn't write** is never replaced.
+- **A file `reylo generate:go` didn't write** is never replaced.
+
+Generate again after an edited query, a changed schema or a new version of Reylo. In CI, `--check` compares without writing, and exits with 1 where a file is out of date, missing or left over:
+
+```sh
+go tool reylo generate:go ./... --check
+```
+
+A statement is read from `reylo/.cache/` where that holds its analysis, and with no database from there alone. `REYLO_OFFLINE=1` reads nothing else, and `REYLO_REQUIRE_LIVE=1` fails where the database can't be reached. A run with an error writes nothing.
+
+`reylo run` and `generators:` take it as the other generators, as `[reylo, generate:go, ./...]`.
 
 ## Types
 
@@ -134,6 +147,43 @@ A parameter for a date or a UUID needs a cast to what the column holds, since SQ
 select id from orders where placed_on >= cast(:since as text)
 ```
 
+### ClickHouse
+
+| ClickHouse type | Go |
+| --- | --- |
+| `Int8` to `Int64`, `UInt8` to `UInt64` | `int8` to `int64`, `uint8` to `uint64` |
+| `Int128`, `Int256`, `UInt128`, `UInt256` | `*big.Int` |
+| `Float32`, `BFloat16`; `Float64` | `float32`; `float64` |
+| `Decimal` | `decimal.Decimal` (github.com/shopspring/decimal) |
+| `Bool` | `bool` |
+| `String`, `FixedString` | `string`, of any bytes |
+| `UUID` | `uuid.UUID` (github.com/google/uuid) |
+| `IPv4`, `IPv6` | `netip.Addr` |
+| `Date`, `Date32` | `time.Time` at midnight UTC, bound as the value's own day whatever its zone |
+| `DateTime`, `DateTime64` | `time.Time`, in UTC whatever zone the column names |
+| `Enum8`, `Enum16` | a `string` type with a constant per label |
+| `Array(T)`, `Map(K, V)` | a slice, a `map[K]V` |
+| `Tuple` | a struct, whose fields are `X1`, `X2` and so on where its elements have no names |
+| `Variant` | a pointer to a struct with a pointer for each type, one of them set, and nil for a null |
+| `Point`, `Ring`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon` | the type of that name in github.com/paulmach/orb |
+| `Nullable(T)`, `LowCardinality(T)` | a pointer; what `T` is |
+
+- **A parameter is sent as text of the type written for it**, `{total:Decimal(12, 2)}`, and held to that type first, since ClickHouse wraps, cuts or misreads a value its type can't hold and reports no error. A finer time is cut, never rounded up.
+- **A column that's read is matched by name and held to its type.** One that is another type than when the code was generated is an error, but for an enum's labels, a decimal's digits, a time's zone and `LowCardinality`. A write goes by the types the statement writes, so generate the code again after altering a table: ClickHouse stores `300` in a column that is now a `UInt8` as `44`.
+- **A `Map` that holds a key twice** is an error when it's read, since a Go map can't. Read it as `x::Array(Tuple(key K, value V))`. Two keys of a parameter's map that ClickHouse would store as one, as two times in one second are for a `DateTime`, are an error too.
+- **What clickhouse-go can't read whole** stops the run, and says what to write instead: a `Map` inside another value, holding a tuple, or keyed by anything but a boolean, an integer of up to 64 bits, a float, a string, a UUID, an enum, a date or a time; a tuple with no names that holds a tuple or an integer of more than 64 bits, or is in another tuple; a `Nullable(Tuple)`; a `Variant` that may hold a list or a tuple. A `Variant` can't be a parameter: pass the type it holds, and cast it in the statement.
+- **A date or a time out of its type's range** is an error for a parameter: `Date32` and `DateTime64` run from 1900 to 2299, since an older server stores one past them as another. Reading one gives it as it's stored.
+- **A `BFloat16` parameter** takes a `float32` that is one, and any other is an error, since ClickHouse would cut it. To have it cut, write `{v:Float32}::BFloat16`.
+- **A date on a day that the server's time zone skipped**, as Samoa did 2011-12-30, is an error when it's read, and so is the day beside it, since clickhouse-go gives both as one time.
+- **The setting `extremes`** is an error over the native protocol, where clickhouse-go gives its two rows as the statement's own. A `DBTX` of your own that wraps the driver's rows hides that, so leave the setting off there.
+- **The setting `send_progress_in_http_headers`** hides a failed write over HTTP: clickhouse-go returns no error, with part of the rows stored. Leave it off for statements that write, or use the native protocol.
+- **A type Reylo doesn't read on ClickHouse**, as `JSON`, `Dynamic`, `Time` and an interval are, stops the run and says what to select instead, as `toJSONString(x)`.
+- **An empty list inside another one** of three dimensions or more, as `[[]]` for an `Array(Array(Array(T)))` or a `MultiPolygon`, is an error of the server's as a parameter.
+- **Over HTTP**, ClickHouse takes 128 KiB of a parameter's text, unless its `http_max_field_value_size` says otherwise. The native protocol takes any.
+- **A `DateTime64(8)`** before 1970 or after 2922 is an error when it's read, since clickhouse-go gives another time for each. Select it as `toString(x)`.
+- **A time in the second before 1970** is an error for a parameter whose type doesn't name UTC, as `DateTime64(3, 'UTC')` does. ClickHouse would lose its sign.
+- **A query's settings** go in its context, by `clickhouse.Context(ctx, clickhouse.WithSettings(…))`.
+
 ### Choosing a type
 
 Under `go.codecs` in the project file, a family of values takes another Go type, named by its import path as `go doc` takes it:
@@ -147,16 +197,25 @@ go:
 
 | Family | Instead of | Takes |
 | --- | --- | --- |
-| `decimal` | `pgtype.Numeric`, `string` | `github.com/shopspring/decimal.Decimal`, `string` |
+| `decimal` | `pgtype.Numeric`, `string`, ClickHouse's `decimal.Decimal` | `github.com/shopspring/decimal.Decimal`, `string`, `float64` |
 | `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID` |
-| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date` |
-| `time` | `pgtype.Time`, `string` | `cloud.google.com/go/civil.Time` |
-| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp` |
-| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz` |
+| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date`, `string` |
+| `time` | `pgtype.Time`, `string` | `cloud.google.com/go/civil.Time`, `string` |
+| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp`, `string` |
+| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz`, `string` |
 | `duration` | `pgtype.Interval` | `time.Duration` |
 | `inet` | `net/netip.Prefix` | `net/netip.Addr` |
+| `vector` (pgvector) | `[]float32` | `github.com/pgvector/pgvector-go.Vector`, and with it `HalfVector` for a `halfvec` and `SparseVector` for a `sparsevec` |
+| `geometry` | `[]byte` | `github.com/twpayne/go-geom.T` |
 
-A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. A `cidr` is a `netip.Prefix` whatever `inet` is, since an address alone can't say a network. The `pgtype` types hold `infinity`, and only `go-pgx` takes them. An array's elements, a composite's fields, a range's bounds and a row parameter's members take the type too, and Postgres's `money` takes `decimal`'s. So does a value in JSON the statement builds. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
+A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, a decimal that no `float64` is exactly, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. A `cidr` is a `netip.Prefix` whatever `inet` is, since an address alone can't say a network. The `pgtype` types hold `infinity`, and are for Postgres alone. An array's elements, a composite's fields, a range's bounds and a row parameter's members take the type too, and Postgres's `money` takes `decimal`'s. So does a value in JSON the statement builds. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs, but for `string`, since the drivers parse a date.
+
+- **A `string` date or time** is ISO 8601's text, `2026-12-29T10:11:12.5`, and an instant's is in UTC, `2026-12-29T10:11:12.5Z`. MySQL's is as MySQL writes it, `2026-12-29 10:11:12.5`. Postgres's `infinity` and a year before 1, `0044-03-15 BC`, are in Postgres's own form. A parameter takes the same forms, or a space for the `T`. Another is an error, as a `datetime` with an offset is, or an `instant` with none, since a database would take it for another time.
+- **`datetime`** chooses the type of MySQL's `TIMESTAMP` too, whose text names no zone.
+- **A date or time that isn't real** is an error as a MySQL parameter, in any Go type: `2026-02-30`, `24:00:00`, `0000-00-00`, a `TIME` past `838:59:59`, or a `YEAR` that isn't 0 or from 1901 to 2155. MySQL would read one in a cast as NULL, or as the nearest it has. So is text that isn't UTF-8, and on Postgres a year past the last it has, 294276, or 5874897 for a `date`.
+- **A `halfvec`** is rounded to its 16-bit floats by pgvector, as a `[]float32` or a `HalfVector`.
+- **A `float64` decimal** is the number whose shortest text it is, so `0.1` is `0.1`. From 2^53 on it's a whole number, and must be that one.
+- **A `geom.T`** has the longitude first, then the latitude, on both databases. Give one the SRID its column has, with `SetSRID`. PostGIS and MySQL refuse another, and MySQL refuses one left out too. A `geography`'s longitude past 180 or latitude past 90 is an error, since PostGIS would move it.
 
 ### Inside JSON
 
@@ -186,7 +245,7 @@ A member of a `::row(…)` or `::rows(…)` parameter has the type a parameter o
 
 - **A member that may be null** is nil for NULL, and one with a `?` is left out for its column's default.
 - **A nil slice** for a member that takes no null is an empty one, but for JSON whose schema takes a `null`, where it is that null. Any other null there, such as an unset `pgtype.Numeric` or a JSON document that is `null`, is an error that names the row and the member, and so is text that isn't valid UTF-8. A JSON `null` is one for a member that may be null too, since the database reads it there as NULL: give nil for that.
-- **A MySQL `datetime` or `timestamp` member** is a `string`, since only the driver knows the zone its DSN names. Set `datetime: cloud.google.com/go/civil.DateTime` to use a `civil.DateTime`.
+- **A MySQL `datetime` or `timestamp` member** is a `string`, since only the driver knows the zone its DSN names. It takes the forms a `string` date or time does, and one with an offset is an error. Set `datetime: cloud.google.com/go/civil.DateTime` to use a `civil.DateTime`.
 
 On MySQL, every row of a call leaves out the same `?` members, since one insert writes them all. A row that differs from the first is an error that names the member.
 
@@ -198,9 +257,11 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 | MySQL | go-sql-driver/mysql v1.9 or later, with and without `parseTime` and `interpolateParams` |
 | SQLite | modernc.org/sqlite v1.38 or later, mattn/go-sqlite3, ncruces/go-sqlite3 |
 | SQL Server | microsoft/go-mssqldb v1.7.2 or later |
+| ClickHouse | ClickHouse/clickhouse-go/v2 v2.52 or later, over its native protocol or HTTP. The generated code doesn't build with an earlier one, which reads and writes some values as others |
 
 - MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads and writes a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
 - With another `loc`, set `parseTime=true` too, or a `datetime` is read as UTC and written in `loc`. The driver still reads a `datetime` in the hour that daylight saving skips there, or repeats, as another instant, which UTC has none of.
+- Leave `parseTime` off to read a MySQL table that holds dates with a zero in them, which a server without `NO_ZERO_IN_DATE` takes. With it on, the driver reads `2026-05-00` as April 30, and `0000-00-00` as the first day of the year 1. With it off, either is an error, or its own text where `go.codecs` makes `date` and `datetime` a `string`.
 - MySQL writes a `FLOAT` with six significant digits on its text protocol, which go-sql-driver/mysql uses for a statement with no parameters.
 - On MySQL, a statement with a decimal, float or time parameter is prepared before it runs, even with `interpolateParams=true`. The driver would otherwise write a decimal or a time in quotes, which MySQL computes with as a double or compares as text, and the float `5.0` as the integer `5`. So `DBTX` has `PrepareContext` there.
 - For a SQLite date column that holds numbers, use `cast(placed_on as integer)`. mattn/go-sqlite3 and ncruces/go-sqlite3 otherwise read any number as a time, so a year or a compact date such as `20260102` comes back as a wrong date.
@@ -211,12 +272,12 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 - A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
 - On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.
 - A `varchar` parameter on SQL Server takes the characters in the database's code page. Any other, such as `李` in a Latin1 database, is an error: keep such text in an `nvarchar` column. A search such as `name like '%' + :q + '%'` takes a `varchar` too, whatever the column, and `N'%' + :q + N'%'` an `nvarchar`.
-- For a `varchar` column whose collation has another code page than the database's, a `_UTF8` one among them, write `:name::nvarchar(40)`. SQL Server otherwise writes the nearest character that page has, or a `?`, and looks for that one.
+- For a `varchar` column whose collation has another code page than the database's, a `_UTF8` one among them, write `:name::nvarchar(40)`. SQL Server otherwise writes the nearest character that page has, or a `?`, and looks for that one. It also cuts text that takes more bytes in the column's page than the column holds, with no error. Generate on a database with production's collation, for the same reason.
 - The rows a write changed are go-mssqldb's count on SQL Server, which adds up the whole batch: a trigger's writes count too, and so does each `declare @name … = …`.
 
 ### Query comments
 
-Each statement ends with a comment that names its `.sql` file, in [sqlcommenter](https://google.github.io/sqlcommenter/)'s format, as in TypeScript. On SQLite it opens the statement:
+Each statement ends with a comment that names its `.sql` file, in [sqlcommenter](https://google.github.io/sqlcommenter/)'s format, as in TypeScript. On SQLite and ClickHouse it opens the statement:
 
 ```sql
 select id, name from users where id = $1 /*file='db%2Fget_user.sql'*/
@@ -234,6 +295,4 @@ Set `sqlcommenter: false` in `.reylo.yaml` to leave it out.
 
 ## Status
 
-A preview: the generated API may change before its release. `internal/gen`'s tests compare the code written for each dialect's statements in `internal/gen/testdata` with its golden files; `e2e/run.sh` generates that code on live databases and runs it on each driver above, the oldest version included. It also writes and reads back every type of each database in every place a value can be: `e2e/matrix/refused/` lists each value the code refuses, and every other one comes back exactly.
-
-ClickHouse isn't there yet.
+A preview: the generated API may change. It has no run-time filters yet, and no migrations from an app's own code. `internal/gen`'s tests compare the code written for each dialect's statements in `internal/gen/testdata` with its golden files; `e2e/run.sh` generates that code on live databases and runs it on each driver above, the oldest version included. It also writes and reads back every type of each database in every place a value can be: `e2e/matrix/refused/` lists each value the code refuses, and every other one comes back exactly.

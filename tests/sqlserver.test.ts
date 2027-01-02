@@ -497,6 +497,14 @@ test("SQL Server: a finer time is compared as it is, and written by the column's
       };
       for (const [name, sql] of Object.entries(rows)) assert.deepEqual(plain((await on(db.pool).run(await built(root, `${name}_${c}`, sql), { v })) as object[]), [], `${c}, ${name}`);
     }
+    // In every form of a write, and in an INTERSECT, which compares as = does.
+    const writes = {
+      top: "set nocount on delete top (1) from times output deleted.id where legacy = :v",
+      named: "delete t output deleted.id from times t where t.legacy = :v",
+      hinted: "merge times with (holdlock) as t using (select 1 as n) s on t.legacy = :v when matched then delete output deleted.id;",
+      intersect: "select id from times where exists (select legacy intersect select :v)",
+    };
+    for (const [name, sql] of Object.entries(writes)) assert.deepEqual(plain((await on(db.pool).run(await built(root, `write_${name}`, sql), { v: after.legacy })) as object[]), [], name);
     // A range that starts just before the row still finds it.
     const range = await built(root, "range", "select id from times where legacy >= :v and legacy < dateadd(hour, 1, :v)");
     assert.deepEqual(plain((await on(db.pool).run(range, { v: "2026-01-02T12:00:00.0021" })) as object[]), [{ id: 1 }]);

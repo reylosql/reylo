@@ -57,6 +57,15 @@ func (m *mapper) oneByte(t *Type) bool {
 	return m.pkg.dialect == "postgres" && t.Kind == "string" && t.Label == "char"
 }
 
+// catalog says whether a type, or an array's element, is one of Postgres's own that it cuts a parameter to with no error:
+// "char" to its first byte, and name to 63.
+func (m *mapper) catalog(t *Type) bool {
+	if t.Kind == "array" && t.Element != nil && t.Element.Type != nil {
+		return m.catalog(t.Element.Type)
+	}
+	return m.oneByte(t) || t.Kind == "string" && t.Label == "name"
+}
+
 // limited says whether a type, or an array's element, keeps less than a value of its kind may hold: a decimal, text or
 // bytes of a stated size, or a time of fewer digits than its database's finest.
 func (m *mapper) limited(t *Type) bool {
@@ -123,7 +132,7 @@ func (t *Type) digits(own bool) int {
 	return 6
 }
 
-// asText is a value whose Go type is a string, or a decimal's, as a *string that is nil for a null.
+// asText is a value whose Go type is a string, or a decimal of any, as a *string that is nil for a null.
 func (m *mapper) asText(t *Type, goType, field string) string {
 	if !strings.HasPrefix(goType, "*") {
 		field = "&" + field
@@ -132,6 +141,9 @@ func (m *mapper) asText(t *Type, goType, field string) string {
 	case m.pkg.codec(t) == shopspring:
 		m.pkg.uses["reyloDecimalText"] = true
 		return "reyloDecimalText(" + field + ")"
+	case t.Kind == "decimal" && strings.TrimPrefix(goType, "*") == "float64":
+		m.pkg.uses["reyloExactText"] = true
+		return "reyloExactText(" + field + ")"
 	case strings.TrimPrefix(goType, "*") != "string":
 		return "(*string)(" + field + ")"
 	}

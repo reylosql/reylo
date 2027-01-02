@@ -79,6 +79,8 @@ const JSON_STATEMENTS: { name: string; page: string; file: string; shows: 'param
 /** How many characters of a type fit on a line before it breaks: the docs' cards' width (lib/remark-mapper.ts), and the JSON section's. */
 const WIDTH = 64;
 const JSON_WIDTH = 40;
+/** The lines a type may take there before the card, as tall as its tallest example, leaves the others mostly empty. */
+const JSON_LINES = 9;
 const THEMES = { light: 'github-light', dark: 'github-dark' };
 
 type Token = { content: string; htmlStyle?: Record<string, string> };
@@ -95,8 +97,9 @@ const slug = (s: string) => s.toLowerCase().replace(/`/g, '').replace(/[^a-z0-9]
 /** A paragraph's first sentence, without the colon that hands off to its example. */
 const firstSentence = (text: string) => (/^(.*?[.:])(\s|$)/.exec(text)?.[1] ?? text).replace(/:$/, '.');
 
-/** Rust types with each `struct` and `enum` on one line where it fits, as `formatType` sets a TypeScript type, and those under the first together. */
+/** Rust types too tall for the JSON section's card with each `struct` and `enum` on one line where it fits, as `formatType` sets a TypeScript type, and those under the first together. */
 function compactRust(types: string): string {
+  if (types.split('\n').length <= JSON_LINES) return types;
   const [first, ...rest] = types.split('\n\n').map((block) => {
     const line = block.replace(/\{\n\s+/, '{ ').replace(/,\n\s+/g, ', ').replace(/,\n\}/, ' }');
     return line.length <= WIDTH && !line.includes('\n') ? line : block;

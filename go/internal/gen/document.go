@@ -158,6 +158,10 @@ func (m *mapper) fromJSON(s Slot, typ string) string {
 	switch {
 	case t.Kind == "decimal" && typ == "string" || m.pkg.money(t) && typ == "string":
 		return use("reyloJSONDigits")
+	case t.Kind == "decimal" && typ == "float64":
+		return use("reyloJSONExact")
+	case isStamp(t) && typ == "string":
+		return fmt.Sprintf("%s(%s(%q))", use("reyloOfText"), use(parse), stampLayout(m.pkg.dialect, t))
 	case t.Kind == "float" && m.pkg.dialect == "sqlite":
 		return use("reyloJSONReal") + "[" + typ + "]"
 	case t.Kind == "time" && m.pkg.dialect == "sqlserver" && typ == "string":

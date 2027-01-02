@@ -1,13 +1,13 @@
 ---
 title: Usage with Go
-description: Typed SQL in Go. Generate Go structs and query methods from .sql files against your live database, on pgx or database/sql.
+description: Typed SQL in Go. Generate Go structs and query methods from .sql files against your live database, on pgx, database/sql, or clickhouse-go.
 ---
 
 <p className="dk-subheader">Typed SQL in Go, inferred from your live database</p>
 
 <Callout title="Preview">
 
-This page is a draft for the next release. In v0.13.0, SQLite needs `STRICT` tables, and many of the types below aren't there yet.
+Reylo for Go needs v0.14 or later, and its API may still change. It has no [dynamic queries](/docs/typescript/dynamic-queries) yet, and can't [run migrations from your code](/docs/migrate/usage).
 
 </Callout>
 
@@ -21,13 +21,13 @@ select id, email, name, bio, role, created_at from users where id = :id
 Add a `//go:generate` directive and run `go generate ./...`, then call the query:
 
 ```go title="main.go"
-//go:generate go tool reylo generate go-pgx ./db
+//go:generate go tool reylo generate:go ./db
 
 // user: *db.GetUserRow (nil when no row matches)
 user, err := db.GetUserQuery{ID: 1}.Run(ctx, pool)
 ```
 
-Each `.sql` file gets a params struct, a row struct, and a `.Run()` method shaped by its cardinality. The generated code runs directly on pgx v5 or `database/sql`.
+Each `.sql` file gets a params struct, a row struct, and a `.Run()` method shaped by its cardinality. The generated code runs directly on pgx v5, `database/sql`, or clickhouse-go.
 
 The examples below run against this Postgres schema:
 
@@ -72,8 +72,7 @@ To use Reylo in Go, you need:
   - **MySQL** 8.0.38 or later
   - **SQLite**
   - **SQL Server** 2019 or later
-
-ClickHouse is not supported by the Go generators yet.
+  - **ClickHouse** 25.11 or later
 
 <div className="dk-steps">
 
@@ -87,14 +86,14 @@ go get -tool github.com/reylosql/reylo/go/cmd/reylo
 
 On first run, `go tool reylo` downloads the matching `reylo` engine binary once. It checks the archive against the release's `SHA256SUMS` and caches it. Set `REYLO_ENGINE_PATH` to use a local binary of the same version instead.
 
-Every other `reylo` [CLI](/docs/reylo/cli) command runs through `go tool reylo` too, such as `go tool reylo migrate`.
+Every other `reylo` [CLI](/docs/reylo/cli) command but `play` runs through `go tool reylo` too, such as `go tool reylo migrate`.
 
 ### Database
 
 Put `.reylo.yaml` and `.env` beside `go.mod`:
 
 ```sh title=".env"
-# or mysql://…, sqlite:./app.db, sqlserver://…
+# or mysql://…, sqlite:./app.db, sqlserver://…, clickhouse+http://…
 DATABASE_URL=postgres://postgres@localhost:5432/app
 ```
 
@@ -114,23 +113,10 @@ A `.sql` file uses the nearest `.reylo.yaml` at or above it. To query two databa
 
 ### Generate
 
-Pick the generator for your database:
-
-| Generator | Databases | Runs on |
-| --- | --- | --- |
-| `go-pgx` | Postgres | pgx v5.7 or later: `*pgxpool.Pool`, `*pgx.Conn`, or `pgx.Tx` |
-| `go-sql` | MySQL, SQLite, and SQL Server | `database/sql`: `*sql.DB`, `*sql.Tx`, or `*sql.Conn` |
-
 Put the directive in any `.go` file of the package holding your `.sql` files:
 
-```go tab="Postgres (go-pgx)" title="db/doc.go"
-//go:generate go tool reylo generate go-pgx
-
-package db
-```
-
-```go tab="MySQL / SQLite / SQL Server (go-sql)" title="db/doc.go"
-//go:generate go tool reylo generate go-sql
+```go title="db/doc.go"
+//go:generate go tool reylo generate:go
 
 package db
 ```
@@ -139,18 +125,26 @@ Run `go generate` and `go mod tidy`:
 
 ```terminal
 $ go generate ./...
-reylo generate go-pgx: 8 statements in 1 package, 9 files changed
+✓ Wrote 9 files in db
 $ go mod tidy
 ```
 
-Running `go mod tidy` adds the packages the generated code imports. That includes `github.com/jackc/pgx/v5` for `go-pgx`, and `github.com/google/uuid` when a statement uses UUIDs.
+Running `go mod tidy` adds the packages the generated code imports. That includes `github.com/google/uuid` when a statement uses UUIDs.
+
+The generated code runs on the driver for your database:
+
+| Database | Runs on |
+| --- | --- |
+| Postgres | pgx v5.7 or later: `*pgxpool.Pool`, `*pgx.Conn`, or `pgx.Tx` |
+| MySQL, SQLite, and SQL Server | `database/sql`: `*sql.DB`, `*sql.Tx`, or `*sql.Conn` |
+| ClickHouse | clickhouse-go v2: what `clickhouse.Open` returns |
 
 You can also run the generator directly on a directory, a `.sql` file, or a recursive `./...` tree:
 
 ```sh
-go tool reylo generate go-pgx ./db
-go tool reylo generate go-pgx ./...
-go tool reylo generate go-pgx ./db --url "$DATABASE_URL"
+go tool reylo generate:go ./db
+go tool reylo generate:go ./...
+go tool reylo generate:go ./db --url "$DATABASE_URL"
 ```
 
 Naming a single `.sql` file regenerates its entire package. A `./...` search skips your `reylo/` directory and follows Go's standard `./...` exclusions, including nested `go.mod` modules.
@@ -163,7 +157,7 @@ Each `.sql` file gets a sibling `<name>.sql.go` file, plus one shared `reylo.go`
 
 ```text
 db/
-  doc.go              //go:generate go tool reylo generate go-pgx
+  doc.go              //go:generate go tool reylo generate:go
   get_user.sql        your query
   get_user.sql.go     GetUserQuery, GetUserRow, Run, Queue
   list_posts.sql      your query
@@ -174,7 +168,7 @@ db/
 For `db/get_user.sql`, Reylo writes `db/get_user.sql.go`:
 
 ```go title="db/get_user.sql.go"
-// Code generated by reylo generate go-pgx from get_user.sql. DO NOT EDIT.
+// Code generated by reylo generate:go from get_user.sql. DO NOT EDIT.
 
 package db
 
@@ -213,14 +207,15 @@ func (q GetUserQuery) Run(ctx context.Context, db DBTX) (*GetUserRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	return reyloAtMostOne(rows, scanGetUserRow)
+	return reyloAtMostOne("get_user.sql", rows, scanGetUserRow)
 }
 
-// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
+// the parameters as it sends the batch, so change nothing they point to before then.
 func (q GetUserQuery) Queue(b *pgx.Batch) *Queued[*GetUserRow] {
 	r := new(Queued[*GetUserRow])
 	b.Queue(getUserSQL, q.ID).Query(func(rows pgx.Rows) error {
-		r.value, r.err = reyloAtMostOne(rows, scanGetUserRow)
+		r.value, r.err = reyloAtMostOne("get_user.sql", rows, scanGetUserRow)
 		r.done = true
 		return r.err
 	})
@@ -282,12 +277,12 @@ type InsertUsersQuery struct {
 
 // InsertUsersUser is each element of the parameter :users.
 type InsertUsersUser struct {
-	Email  string     `json:"email"`
-	Name   string     `json:"name"`
-	Bio    *string    `json:"bio"`
-	Avatar []byte     `json:"avatar"`
-	Role   *UserRole  `json:"role,omitempty"`
-	Tags   *[]string  `json:"tags,omitempty"`
+	Email  string    `json:"email"`
+	Name   string    `json:"name"`
+	Bio    *string   `json:"bio"`
+	Avatar []byte    `json:"avatar"`
+	Role   *UserRole `json:"role,omitempty"`
+	Tags   *[]string `json:"tags,omitempty"`
 }
 ```
 
@@ -317,7 +312,7 @@ The return signature of `.Run()` matches the statement's inferred cardinality:
 | Exactly one row | `(<Name>Row, error)` |
 | At most one row | `(*<Name>Row, error)`, `nil` when no row matches |
 | Any number of rows | `([]<Name>Row, error)`, plus `.All()` (`iter.Seq2[<Name>Row, error]`) |
-| No rows | `(int64, error)`, the number of rows changed |
+| No rows | `(int64, error)`, the number of rows changed, or `error` alone on ClickHouse |
 
 Each cardinality produces a matching `.Run()` signature:
 
@@ -337,9 +332,9 @@ func (q SetRoleQuery) Run(ctx context.Context, db DBTX) (int64, error)
 
 Every row field gets a `json` tag with its SQL column name. A column's comment becomes a Go doc comment.
 
-Columns of a `select *` are matched by name, so their order can differ between databases. A single-row query that returns more rows fails with `ErrTooManyRows`. That's pgx's error on `go-pgx`, and the generated package's own on `go-sql`.
+Columns of a `select *` are matched by name, so their order can differ between databases. A single-row query that returns more rows fails with `ErrTooManyRows`. That's pgx's error on Postgres, and the generated package's own elsewhere.
 
-### Streaming
+### Streams
 
 Statements that return any number of rows also get an `.All()` method returning `iter.Seq2[<Name>Row, error]`:
 
@@ -356,7 +351,7 @@ Rows stream as they arrive and close automatically when iteration ends.
 
 ### Batches
 
-With `go-pgx`, `.Queue()` adds a query to a `*pgx.Batch` and returns a typed `*Queued[T]` handle:
+On Postgres, `.Queue()` adds a query to a `*pgx.Batch` and returns a typed `*Queued[T]` handle:
 
 ```go
 var batch pgx.Batch
@@ -375,11 +370,13 @@ total, err := count.Result() // db.CountUsersRow
 
 Calling `.Result()` before the batch closes returns `ErrNotRun`. The same happens if an earlier statement in the batch failed.
 
+Don't change a slice or anything else a query points to until the batch is sent, since pgx reads it then.
+
 ### Transactions
 
 The shared `reylo.go` defines a `DBTX` interface that both pools and transactions implement:
 
-```go tab="Postgres (go-pgx)"
+```go tab="Postgres"
 tx, err := pool.Begin(ctx)
 if err != nil {
 	return err
@@ -392,7 +389,7 @@ if _, err := (db.SetRoleQuery{Role: db.UserRoleAdmin, ID: 1}).Run(ctx, tx); err 
 return tx.Commit(ctx)
 ```
 
-```go tab="database/sql (go-sql)"
+```go tab="MySQL, SQLite, SQL Server"
 tx, err := sqlDB.BeginTx(ctx, nil)
 if err != nil {
 	return err
@@ -653,7 +650,7 @@ Every query carries a comment naming its file, in [sqlcommenter](https://google.
 sqlcommenter: false
 ```
 
-### Errors and cleanup
+### Errors
 
 If any statement fails analysis, the generator prints the database error at its location and writes nothing:
 
@@ -663,18 +660,50 @@ db/get_user.sql:1:12 - error: column "nme" does not exist (42703)
 
 1 select id, nme from users where id = :id
              ~~~
-reylo generate go-pgx: wrote nothing, since a statement has an error
+db/doc.go:1: running "go": exit status 1
 ```
+
+At run time, an error names the query's file, and the parameter or column it's about:
+
+```
+insert_invoices.sql: parameter :invoices: row 1: member total: it is null, and the statement takes no null for it
+```
+
+Your database's own errors are the driver's, so `errors.As` finds a `*pgconn.PgError` on Postgres.
+
+### Keeping code current
+
+Generate again after you edit a query, change your schema or upgrade Reylo. Until then, your app runs the old SQL.
 
 How generated files stay clean:
 
 - **Deleted queries:** Removing a `.sql` file deletes its `.sql.go` on the next run. Once no `.sql` files remain, `reylo.go` is removed too.
-- **Hand-written files:** Any `.sql.go` or `reylo.go` without the `// Code generated by reylo generate` header is never overwritten or deleted. The run stops and asks you to rename it.
+- **Hand-written files:** Any `.sql.go` or `reylo.go` without the `// Code generated by reylo generate:go` header is never overwritten or deleted. The run stops and asks you to rename it.
 
-In CI, re-run generation against your test database and fail on any diff:
+### CI
+
+Check that the committed code matches your queries and your database:
+
+```terminal
+$ go tool reylo generate:go ./... --check
+✗ db/list_posts.sql.go is out of date
+✗ db/search_posts.sql.go is missing
+  To write what the queries need now:
+    go tool reylo generate:go ./...
+```
+
+It writes nothing. It exits with 1 when a file is out of date, missing, or left over from a deleted query.
+
+To fail when the database can't be reached, export [`REYLO_REQUIRE_LIVE=1`](/docs/deployment#offline-builds).
+
+### Offline builds
+
+Building your app needs no database, since the generated code is in your repository.
+
+Generating without one reads the [cached analyses](/docs/deployment#offline-builds) in `reylo/.cache/`, and prints a warning. To read only the cache, export `REYLO_OFFLINE=1`:
 
 ```sh
-go generate ./... && git diff --exit-code
+REYLO_OFFLINE=1 go generate ./...
 ```
 
 ## Types
@@ -693,7 +722,7 @@ Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `
 | Timestamp with time zone | `time.Time`; Postgres `infinity` errors when read |
 | Date or timestamp without time zone | `time.Time`, wall clock in UTC regardless of driver zone |
 | `datetime`, `timestamp` (MySQL) | `time.Time` in the driver's `loc`, UTC by default |
-| `numeric`, `decimal`, `money` | `pgtype.Numeric` on `go-pgx`; exact text as `string` on `go-sql` |
+| `numeric`, `decimal`, `money` | `pgtype.Numeric` on Postgres; exact text as `string` on MySQL and SQL Server |
 | `interval` (Postgres) | `pgtype.Interval` |
 | `time` (Postgres) | `pgtype.Time` |
 | `time` (MySQL) | `time.Duration` |
@@ -730,16 +759,20 @@ Name a type by its import path. These are the choices:
 
 | Codec | Default | Other types |
 | --- | --- | --- |
-| `decimal` | `pgtype.Numeric`, or `string` on `go-sql` | `github.com/shopspring/decimal.Decimal`, `string` |
+| `decimal` | `pgtype.Numeric`, `string` on MySQL and SQL Server, or `decimal.Decimal` on ClickHouse | `github.com/shopspring/decimal.Decimal`, `string`, `float64` |
 | `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID`, from Go 1.27's standard library |
-| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date` |
-| `time` | `pgtype.Time`, or `string` on SQL Server | `cloud.google.com/go/civil.Time` |
-| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp` |
-| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz` |
+| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date`, `string` |
+| `time` | `pgtype.Time`, or `string` on SQL Server | `cloud.google.com/go/civil.Time`, `string` |
+| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp`, `string` |
+| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz`, `string` |
 | `duration` | `pgtype.Interval` | `time.Duration` |
-| `inet` | `net/netip.Prefix` | `net/netip.Addr` |
+| `inet` | `net/netip.Prefix`, or `net/netip.Addr` on ClickHouse | `net/netip.Addr` |
+| `vector` | `[]float32` | `github.com/pgvector/pgvector-go.Vector`, with `HalfVector` and `SparseVector` |
+| `geometry` (PostGIS and MySQL) | `[]byte` | `github.com/twpayne/go-geom.T` |
 
-A value the type can't hold returns an error that names the column, such as `NaN` for a `decimal.Decimal`. The `pgtype` choices hold Postgres's `infinity`, and work on `go-pgx` only.
+A value the type can't hold returns an error that names the column, such as `NaN` for a `decimal.Decimal`, or a decimal that isn't exactly a `float64`.
+
+The `pgtype` and pgvector types work on Postgres only. A `string` date or time is ISO 8601, like `2026-12-29T10:11:12.5`, with an instant in UTC. On MySQL it's as MySQL writes it, and `datetime` sets the type of `TIMESTAMP` too.
 
 ### SQLite columns
 
@@ -764,6 +797,61 @@ SQLite compares dates and UUIDs as they're stored, so cast those parameters to w
 
 ```sql title="db/orders_since.sql"
 select id from orders where placed_on >= cast(:since as text)
+```
+
+### ClickHouse types [#clickhouse]
+
+ClickHouse's types follow the table above, plus these:
+
+| ClickHouse type | Go type |
+| --- | --- |
+| `Int128`, `Int256`, `UInt128`, `UInt256` | `*big.Int` |
+| `Decimal` | `decimal.Decimal` (`github.com/shopspring/decimal`) |
+| `String`, `FixedString` | `string`, holding any bytes |
+| `IPv4`, `IPv6` | `netip.Addr` |
+| `Date`, `Date32` | `time.Time`, midnight in UTC |
+| `DateTime`, `DateTime64` | `time.Time` in UTC, whatever the column's zone |
+| `Array(T)` | Slice |
+| `Map(K, V)` | `map[K]V`; a key that comes twice is an error when read |
+| `Tuple(a T, b U)` | Struct with those fields |
+| `Tuple(T, U)` | Struct with fields `X1` and `X2` |
+| `Variant(T, U)` | Struct with a pointer for each type, one of them set |
+| `Point`, `Ring`, `Polygon`, and the other geometric types | `orb.Point`, `orb.Ring`, `orb.Polygon`, and so on (`github.com/paulmach/orb`) |
+
+Each parameter takes the type written for it:
+
+```sql title="db/add_order.sql" dialect="clickhouse"
+insert into orders (id, total, placed_at, items)
+values (
+  {id:UInt64},
+  {total:Decimal(12, 2)},
+  {placed_at:DateTime64(3, 'UTC')},
+  {items:Array(Tuple(sku String, quantity UInt32))}
+)
+```
+
+A list of tuples is a slice of structs:
+
+```go
+err := db.AddOrderQuery{
+	ID:       7,
+	Total:    decimal.RequireFromString("12.50"),
+	PlacedAt: time.Now(),
+	Items:    []db.AddOrderItem{{Sku: "A1", Quantity: 2}},
+}.Run(ctx, conn)
+```
+
+A value the type can't hold is an error that names the parameter, where ClickHouse would store another one:
+
+```
+add_order.sql: parameter :total: it has 3 digits after the point, and its type keeps 2
+```
+
+To set ClickHouse's settings for one query, pass them in its context:
+
+```go
+fast := clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{"max_execution_time": 5}))
+stats, err := db.OrderStatsQuery{UserID: 1}.Run(fast, conn)
 ```
 
 ### Inside JSON
@@ -792,14 +880,19 @@ A `CHECK` or a cast types JSON by its [JSON Schema](#json):
 | `enum` of strings | A `string` type named after its key |
 | Key that may be missing or `null` | `JSONOptional[T]` (in `reylo.go`) |
 
-### Unsupported types
+### Limits
 
-These fail generation:
+These types fail generation:
 
 | Unsupported type | Instead |
 | --- | --- |
 | A Postgres row with no declared type, such as `row(1, 'a')` | Select its fields, or cast it to a composite type |
-| Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
+| Non-`SET` array columns on MySQL, SQLite, and SQL Server | Cast to text or JSON in SQL |
+| A ClickHouse `Map` inside another value, holding tuples, or keyed by an address, a decimal, an array, or a 128-bit or wider integer | `x::Array(Tuple(key K, value V))` |
+| A ClickHouse tuple with no names, when it holds a tuple or a 128-bit or wider integer, or is in another tuple | Name its elements: `x::Tuple(a UInt8, b String)` |
+| A `Nullable(Tuple)` column | Select its elements: `x.a` |
+| A `Variant` that may hold a list or a tuple | Select one of its types: `x.String` |
+| A `Variant` parameter | Pass the type it holds, and cast it in SQL |
 | A cast's `pattern` with a lookahead, a lookbehind, or a backreference | Check the value first, and leave the pattern out of the cast |
 
 To read nested Postgres arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. Every array is then a `pgtype.Array[T]`, which holds its dimensions.
@@ -808,10 +901,11 @@ To read nested Postgres arrays, set [`allow_nested_arrays`](/docs/configuration#
 
 Tested Go drivers by database:
 
-- **Postgres (`go-pgx`):** `github.com/jackc/pgx/v5` v5.7 or later
-- **MySQL (`go-sql`):** `github.com/go-sql-driver/mysql` v1.9 or later, with and without `parseTime`
-- **SQLite (`go-sql`):** `modernc.org/sqlite` v1.38 or later, `github.com/mattn/go-sqlite3`, and `github.com/ncruces/go-sqlite3`
-- **SQL Server (`go-sql`):** `github.com/microsoft/go-mssqldb` v1.7.2 or later
+- **Postgres:** `github.com/jackc/pgx/v5` v5.7 or later
+- **MySQL:** `github.com/go-sql-driver/mysql` v1.9 or later, with and without `parseTime`
+- **SQLite:** `modernc.org/sqlite` v1.38 or later, `github.com/mattn/go-sqlite3`, and `github.com/ncruces/go-sqlite3`
+- **SQL Server:** `github.com/microsoft/go-mssqldb` v1.7.2 or later
+- **ClickHouse:** `github.com/ClickHouse/clickhouse-go/v2` v2.52 or later, over its native protocol or HTTP
 
 Open a pool or `*sql.DB` as usual and pass it to `.Run()`:
 
@@ -875,11 +969,34 @@ defer sqlDB.Close()
 user, err := db.GetUserQuery{ID: 1}.Run(ctx, sqlDB)
 ```
 
+```go tab="ClickHouse"
+import "github.com/ClickHouse/clickhouse-go/v2"
+
+conn, err := clickhouse.Open(&clickhouse.Options{
+	Addr: []string{"localhost:9000"},
+	Auth: clickhouse.Auth{Database: "app", Username: "default", Password: "secret"},
+})
+if err != nil {
+	return err
+}
+defer conn.Close()
+
+user, err := db.GetUserQuery{ID: 1}.Run(ctx, conn)
+```
+
 Driver details to keep in mind:
 
 - **MySQL timestamps:** MySQL returns `TIMESTAMP` in the session time zone, while `go-sql-driver/mysql` defaults `loc` to UTC. Set `loc=UTC&time_zone=%27%2B00%3A00%27` in your DSN so `time.Time` holds the stored instant. In a `loc` with daylight saving, the driver misreads a `DATETIME` in the hour the clocks skip.
+- **MySQL dates that aren't real:** Passing one is an error, such as `2026-02-30`. To read a table that holds `2026-05-00` or `0000-00-00`, leave `parseTime` off. With it on, the driver reads them as other days.
 - **MySQL `FLOAT`:** MySQL writes `FLOAT` with six significant digits on its text protocol, which `go-sql-driver/mysql` uses for statements without parameters.
 - **SQLite dates as text:** Select `cast(day as blob)` to get the stored text as `[]byte`. Some drivers turn `cast(day as text)` into a `time.Time`, and reading that row fails.
 - **SQLite dates as numbers:** Select `cast(day as integer)`. Some drivers otherwise read any number as Unix time, so `20260102` becomes a day in 1970.
-- **SQL Server `varchar`:** A character the database's code page lacks is an error, such as `李` in a Latin1 database. Keep such text in an `nvarchar` column. If a column's collation has another code page than the database's, cast its parameter, as in `:name::nvarchar(40)`.
+- **SQL Server `varchar`:** A character the database's code page lacks is an error, such as `李` in a Latin1 database. Keep such text in an `nvarchar` column. If a column's collation has another code page than the database's, cast its parameter, as in `:name::nvarchar(40)`. SQL Server otherwise changes or cuts some text. Generate on a database with production's collation.
 - **SQL Server UUIDs:** Generated code reads `uniqueidentifier` in SQL Server's mixed-endian byte order, `go-mssqldb`'s default. Leave `guid conversion` off.
+- **ClickHouse times before 1970:** ClickHouse misreads a time in the second before 1970 unless its type names UTC, as `DateTime64(3, 'UTC')` does. Passing one to any other type is an error.
+- **ClickHouse date ranges:** A `Date32` or `DateTime64` parameter takes 1900 to 2299. Outside it, some servers store another date, so it's an error.
+- **ClickHouse `BFloat16`:** A parameter that would be cut is an error. To cut it, write `{v:Float32}::BFloat16`.
+- **ClickHouse over HTTP:** The server takes 128 KiB per parameter by default. Use the native protocol for long lists.
+- **ClickHouse writes over HTTP:** Leave `send_progress_in_http_headers` off for them. With it on, the driver returns no error for a write that fails.
+- **ClickHouse `extremes`:** Turn this setting off for Reylo's queries. On the native protocol, the driver returns its rows as yours, so the query fails.
+- **ClickHouse `DateTime64(8)`:** The driver gives two times 2,922 years apart as one. Reading a time before 1970 or after 2922 at that precision is an error, so select it as `toString(x)`.

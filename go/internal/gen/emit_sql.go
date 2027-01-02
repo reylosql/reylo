@@ -17,12 +17,12 @@ type DBTX interface {
 var ErrTooManyRows = errors.New("the statement returned more than one row")
 
 // reyloExactlyOne reads the row of a statement that returns exactly one: sql.ErrNoRows when there is none.
-func reyloExactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
-	r, err := reyloAtMostOne(rows, scan)
+func reyloExactlyOne[T any](file string, rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
+	r, err := reyloAtMostOne(file, rows, scan)
 	if err != nil || r == nil {
 		var zero T
 		if err == nil {
-			err = sql.ErrNoRows
+			err = fmt.Errorf("%s: %w", file, sql.ErrNoRows)
 		}
 		return zero, err
 	}
@@ -30,7 +30,7 @@ func reyloExactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T,
 }
 
 // reyloAtMostOne reads the row of a statement that returns at most one: nil when there is none.
-func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
+func reyloAtMostOne[T any](file string, rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
 	defer reyloCloseRows(rows, &err)
 	if !rows.Next() {
 		return nil, rows.Err()
@@ -40,7 +40,7 @@ func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *
 		return nil, err
 	}
 	if rows.Next() {
-		return nil, ErrTooManyRows
+		return nil, fmt.Errorf("%s: %w", file, ErrTooManyRows)
 	}
 	return &r, rows.Err()
 }
@@ -104,20 +104,19 @@ func reyloEnded(rows *sql.Rows) error {
 }
 `
 
-// emitSQLPackage writes reylo.go for database/sql: DBTX, the row readers, and the helpers the
-// package's statements use.
-func emitSQLPackage(p *pkg) ([]byte, error) {
+// emitPackageOn writes reylo.go for database/sql or ClickHouse: base, which is DBTX and the row readers and needs
+// needed's imports, and the helpers the package's statements use.
+func emitPackageOn(p *pkg, base string, needed ...string) ([]byte, error) {
 	names, imports, err := usedHelpers(p)
 	if err != nil {
 		return nil, err
 	}
-	for _, imp := range []string{"context", "database/sql", "errors", "iter"} {
+	for _, imp := range needed {
 		imports[imp] = true
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s %s. DO NOT EDIT.\n\npackage %s\n\nimport (\n", header, p.target, p.name)
+	fmt.Fprintf(&b, "%s. DO NOT EDIT.\n\npackage %s\n\nimport (\n", header, p.name)
 	b.WriteString(importLines(imports))
-	base := sqlBase
 	switch p.dialect {
 	case "mysql":
 		base = strings.Replace(base, "\tQueryContext(", "\tPrepareContext(ctx context.Context, query string) (*sql.Stmt, error)\n\tQueryContext(", 1)

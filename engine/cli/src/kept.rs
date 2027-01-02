@@ -103,7 +103,7 @@ impl Reading {
 }
 
 /// A kept analysis, as the engine gave it but for what its JSON leaves out.
-fn loaded(kept: Value) -> Option<Analysis> {
+pub(crate) fn loaded(kept: Value) -> Option<Analysis> {
     let mut analysis: Analysis = serde_json::from_value(kept).ok()?;
     if let Some(capabilities) = &mut analysis.capabilities {
         capabilities.foreign_key_writes = analysis.foreign_key_writes;

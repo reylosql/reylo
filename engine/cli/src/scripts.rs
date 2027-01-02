@@ -359,7 +359,7 @@ async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, u
 
 /// A step that runs Reylo, as this reylo, from the project's root, with the run's `--url`.
 fn reylo(project: &Project, step: &Step, url: Option<&str>) -> Result<std::process::Command, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find the reylo binary to run: {e}"))?;
+    let exe = crate::generators::program(step.command.get(1).map(String::as_str)).map_err(|e| format!("cannot find the reylo binary to run: {e}"))?;
     let mut command = std::process::Command::new(exe);
     command.current_dir(&step.dir).env(crate::matched::MATCHED, "1");
     // It reads the project's env files itself, by its own rules: a value of one handed to it as the
