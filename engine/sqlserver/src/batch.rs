@@ -406,7 +406,7 @@ fn closed(tokens: &[TokenWithSpan], open: usize) -> usize {
 /// DELETE may leave FROM out, name its table before a FROM of its own, and have its OUTPUT between the two
 /// (`delete x output deleted.id from t x where …`), which sqlparser reads after both.
 fn plain_writes(tokens: &mut Vec<TokenWithSpan>) {
-    use Keyword::{DELETE, DENY, FOR, FROM, GRANT, INSERT, INTO, MERGE, ON, OUTPUT, PERCENT, REVOKE, THEN, TOP, UPDATE, WHERE, WITH};
+    use Keyword::{AFTER, CASCADE, CASE, DELETE, DENY, END, FOR, FROM, GRANT, INSERT, INTO, MERGE, NO, OF, OUTPUT, PERCENT, REVOKE, SELECT, SET, THEN, TOP, UPDATE, WHERE, WITH};
     let mut previous: Option<TokenWithSpan> = None;
     let mut i = 0;
     while i < tokens.len() {
@@ -417,14 +417,20 @@ fn plain_writes(tokens: &mut Vec<TokenWithSpan>) {
             continue;
         }
         // No statement starts in a MERGE's clause, a key's action, a trigger's events or a permission's list.
-        let inside = previous.replace(word.clone()).is_some_and(|t| t.token == Token::Comma || is_word(&t, &[THEN, ON, FOR, GRANT, DENY, REVOKE]));
+        let inside = previous.replace(word.clone()).is_some_and(|t| t.token == Token::Comma || is_word(&t, &[THEN, AFTER, FOR, OF, GRANT, DENY, REVOKE]));
         let mut at = significant(tokens, here + 1);
-        if inside || !is_word(&word, &[DELETE, INSERT, MERGE, UPDATE]) || at == tokens.len() {
+        // `on delete cascade`, where `set nocount on delete t` is two statements.
+        let action = tokens.get(at).is_none_or(|t| is_word(t, &[CASCADE, NO, SET]));
+        if inside || action || !is_word(&word, &[DELETE, INSERT, MERGE, UPDATE]) {
             continue;
         }
         let open = |tokens: &[TokenWithSpan], k: usize| tokens.get(k).is_some_and(|t| t.token == Token::LParen);
         if is_word(&word, &[DELETE, UPDATE]) && is_word(&tokens[at], &[TOP]) && open(tokens, significant(tokens, at + 1)) {
             let mut end = closed(tokens, significant(tokens, at + 1));
+            // One that reads a table says something of its own.
+            if tokens[at..end].iter().any(|t| is_word(t, &[SELECT])) {
+                continue;
+            }
             let percent = significant(tokens, end);
             if tokens.get(percent).is_some_and(|t| is_word(t, &[PERCENT])) {
                 end = percent + 1;
@@ -448,8 +454,15 @@ fn plain_writes(tokens: &mut Vec<TokenWithSpan>) {
         }
         // Where a clause ends: at one of these words outside parentheses, or at the next statement.
         let clause = |tokens: &[TokenWithSpan], from: usize, words: &[Keyword]| {
-            let mut k = from;
+            let (mut k, mut cases) = (from, 0);
             while let Some(t) = tokens.get(k) {
+                if is_word(t, &[CASE]) {
+                    cases += 1;
+                } else if cases > 0 {
+                    cases -= usize::from(is_word(t, &[END]));
+                    k += 1;
+                    continue;
+                }
                 let next = tokens.get(significant(tokens, k + 1));
                 let starts = is_word(t, STATEMENT_WORDS) && !(is_word(t, &[WITH]) && next.is_some_and(|t| t.token == Token::LParen));
                 if is_word(t, words) || starts || t.token == Token::SemiColon {
@@ -816,13 +829,16 @@ mod tests {
             ("delete x output deleted.id, c.n from o x inner join c with (nolock) on c.id = x.id where c.n = (select max(n) from c)", "DELETE x FROM o x INNER JOIN c WITH (nolock) ON c.id = x.id OUTPUT deleted.id, c.n WHERE c.n = (SELECT max(n) FROM c)"),
             ("delete from o with (rowlock) output deleted.id into @gone (id) from o join c on c.id = o.id select id from @gone", "DELETE o FROM o JOIN c ON c.id = o.id OUTPUT deleted.id INTO @gone(id); SELECT id FROM @gone"),
             ("with q as (select id from o) delete q where id = 1", "WITH q AS (SELECT id FROM o) DELETE FROM q WHERE id = 1"),
+            ("set nocount on delete top (1) from o where id = 1", "SET nocount on; DELETE FROM o WHERE id = 1"),
+            ("delete x output case when deleted.id > 0 then (case id when 1 then 2 end) else 0 end as n from o x join c on c.id = case when x.id = 1 then 1 else 2 end where x.id = 3", "DELETE x FROM o x JOIN c ON c.id = CASE WHEN x.id = 1 THEN 1 ELSE 2 END OUTPUT CASE WHEN deleted.id > 0 THEN (CASE id WHEN 1 THEN 2 END) ELSE 0 END AS n WHERE x.id = 3"),
             ("update top (5) o set a = 1 where a = 2", "UPDATE o SET a = 1 WHERE a = 2"),
             ("insert into o with (tablockx) (a) values (1) delete o", "INSERT INTO o (a) VALUES (1); DELETE FROM o"),
             ("merge into o with (holdlock, rowlock) as t using c on t.id = c.id when matched then delete when not matched then insert (id) values (c.id);", "MERGE INTO o AS t USING c ON t.id = c.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (id) VALUES (c.id)"),
         ] {
             assert_eq!(read(sql), plain, "{sql}");
         }
-        // With its TOP, an INSERT may write no row.
+        // A TOP may read a table of its own, and with one an INSERT may write no row.
+        assert!(parse("delete top ((select max(n) from c)) from o").is_none());
         assert!(parse("insert top (@p_1) into o (a) select a from c").is_none());
     }
 

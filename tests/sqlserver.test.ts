@@ -499,7 +499,7 @@ test("SQL Server: a finer time is compared as it is, and written by the column's
     }
     // In every form of a write, and in an INTERSECT, which compares as = does.
     const writes = {
-      top: "delete top (1) from times output deleted.id where legacy = :v",
+      top: "set nocount on delete top (1) from times output deleted.id where legacy = :v",
       named: "delete t output deleted.id from times t where t.legacy = :v",
       hinted: "merge times with (holdlock) as t using (select 1 as n) s on t.legacy = :v when matched then delete output deleted.id;",
       intersect: "select id from times where exists (select legacy intersect select :v)",
