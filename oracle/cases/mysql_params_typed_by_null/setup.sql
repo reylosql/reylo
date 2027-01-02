@@ -11,7 +11,7 @@
 -- CASE with its ELSE NULL written, while the CASE alone, which the server types as text, stands.
 -- A MIN or a MAX whose every value is a parameter has nothing to type it either: the prepare calls it a
 -- binary string, and MySQL answers 0 for any text, so `extreme_grouped`, `extreme_branch`,
--- `extreme_inside` and `extreme_windowed` are refused. So is `extreme_first_two`, whose GREATEST takes
+-- `extreme_derived`, `extreme_inside` and `extreme_windowed` are refused. So is `extreme_first_two`, whose GREATEST takes
 -- the type of its first two arguments on 8.0 and 8.4. A cast, another value that types the
 -- parameters and a parameter alone are text.
 create table t0 (id int primary key, vb varbinary(10), vc varchar(10));
