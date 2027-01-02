@@ -180,7 +180,8 @@ pub(crate) fn iso(text: &str) -> Option<Parts> {
     }
     if let Some(clock) = clock {
         let (clock, zulu) = clock.strip_suffix('Z').map_or((clock, false), |clock| (clock, true));
-        let (clock, offset) = clock.find(['+', '-']).map_or((clock, None), |at| (&clock[..at], Some(&clock[at..])));
+        // The `time` crate's own text has a space before its offset.
+        let (clock, offset) = clock.find(['+', '-']).map_or((clock, None), |at| (clock[..at].strip_suffix(' ').unwrap_or(&clock[..at]), Some(&clock[at..])));
         let (whole, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
         let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
         if digits < fraction.len() {
@@ -218,7 +219,7 @@ pub(crate) fn iso(text: &str) -> Option<Parts> {
 /// An interval's months, days and microseconds from its text, as Postgres writes one in the session's `intervalstyle`, of
 /// the two that it and other clients read: `postgres`, as `1 year 2 mons -3 days +04:05:06.789`, and `iso_8601`, as
 /// `P1Y2M-3DT4H5M6.789S`. ISO 8601's may have weeks too, and one sign for all of it in front of parts that have none.
-/// A finer fraction is cut.
+/// A number alone is one of seconds, as it is to Postgres. A finer fraction is cut.
 #[cfg(feature = "postgres")]
 pub(crate) fn interval(text: &str) -> Option<(i32, i32, i64)> {
     let (mut months, mut days, mut micros) = (0i64, 0i64, 0i128);
@@ -236,6 +237,9 @@ pub(crate) fn interval(text: &str) -> Option<(i32, i32, i64)> {
         "infinity" => return Some((i32::MAX, i32::MAX, i64::MAX)),
         "-infinity" => return Some((i32::MIN, i32::MIN, i64::MIN)),
         _ => {}
+    }
+    if let Some(micros) = seconds(text) {
+        return Some((0, 0, micros.try_into().ok()?));
     }
     let (sign, iso) = match text.strip_prefix(['-', '+']).filter(|iso| iso.starts_with('P')) {
         Some(iso) => (if text.starts_with('-') { -1 } else { 1 }, iso),
@@ -441,6 +445,7 @@ mod tests {
     fn an_apps_own_text_is_its_parts() {
         let read = |text| iso(text).unwrap_or_else(|| panic!("{text}"));
         assert_eq!(read("2026-10-20T10:00Z"), read("2026-10-20 10:00:00+00"));
+        assert_eq!(read("2026-10-20 10:00:00.5 +02:00:00"), read("2026-10-20T10:00:00.5+02:00"));
         assert_eq!(read("10:00:00.1234567899").clock, Some((10, 0, 0, 123_456_789)));
         assert_eq!((read("-000043-03-15"), read("+010000-01-01").date), (read("0044-03-15 BC"), Some((10_000, 1, 1))));
     }
@@ -490,6 +495,7 @@ mod tests {
             assert_eq!((duration(parts).as_str(), interval(text)), (text, Some(parts)));
         }
         assert_eq!((interval("P2W"), interval("PT1.9999999S"), interval("+P1D")), (Some((0, 14, 0)), Some((0, 0, 1_999_999)), Some((0, 1, 0))));
+        assert_eq!((interval("-90.500000000"), interval("90"), interval("9223372036854.775808")), (Some((0, 0, -90_500_000)), Some((0, 0, 90_000_000)), None));
         for text in ["PT1.S", "PT1.é12345S", "P1.5D", "PT99999999999999999999H", "PT170141183460469231731687303715884.999999S", "--P1D", "1 day 1:2:03", "", "P", "PT", "P1DT", "04:60:00", "04:05:61", "04:05:6", "--1:02:03", "+-1:02:03", "PT--5S", "-P1M-1D", "-P+1D"] {
             assert_eq!(interval(text), None, "{text}");
         }

@@ -168,6 +168,14 @@ impl<K: Kind> Fit for InText<K> {
     }
 }
 
+/// What a member that a row of the crate's own writes as `text` is sent as, by its database's `sql`, within `limit`.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn member<K: Kind>(text: &str, limit: Option<Limit>, sql: impl Fn(What, &str) -> Result<String, BoxError>) -> Result<String, String> {
+    let text = InText::<K>::new(text);
+    let text = if let Some(limit) = limit { text.fit(limit)? } else { text };
+    sql(K::IS, &text.0).map_err(|why| format!("can't be sent: {why}"))
+}
+
 /// A decimal's sign and its digits, the last so many of them after its point, from its text.
 pub(crate) fn number(text: &str) -> Option<(bool, String, i64)> {
     let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
@@ -389,8 +397,8 @@ mod postgres {
     }
 
     /// The text Postgres is sent for a member a row of the crate's own writes as `text`.
-    pub fn pg_member<K: Kind>(text: &str) -> Result<String, String> {
-        sql(K::IS, text).map_err(|e| e.to_string())
+    pub fn pg_member<K: Kind>(text: &str, limit: Option<Limit>) -> Result<String, String> {
+        member::<K>(text, limit, sql)
     }
 
     impl<K: Kind> PgRangeText for InText<K> {
@@ -624,8 +632,8 @@ mod mysql {
     }
 
     /// The text MySQL is sent for a member a row of the crate's own writes as `text`.
-    pub fn mysql_member<K: Kind>(text: &str) -> Result<String, String> {
-        sql(K::IS, text, true).map_err(|e| e.to_string())
+    pub fn mysql_member<K: Kind>(text: &str, limit: Option<Limit>) -> Result<String, String> {
+        member::<K>(text, limit, |is, text| sql(is, text, true))
     }
 
     impl<K: Kind> Wire<MysqlWire> for InText<K> {

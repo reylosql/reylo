@@ -178,28 +178,33 @@ pub enum Rule {
     /// The JSON Schema its column list writes.
     Schema(&'static crate::json_schema::JsonSchema),
     /// A kind of value the project file asks for the text of: what its type holds, as [`Rule::Fits`], and the text its
-    /// database is sent for the one the row writes, or why it is none of that kind.
-    Text { limit: Option<Limit>, write: fn(&str) -> Result<String, String> },
+    /// database is sent for the one the row writes, within that, or why it is none of that kind.
+    Text { limit: Option<Limit>, write: WriteText },
 }
 
+type WriteText = fn(&str, Option<Limit>) -> Result<String, String>;
+
 /// `value`, the JSON of a text or a list of them, each as `write` gives it, or none where it is the same. A value that
-/// is no text, as a number, stays as it is.
-fn written_texts(value: &str, write: fn(&str) -> Result<String, String>) -> Result<Option<String>, String> {
+/// is no text, as a number, is held to `limit` alone.
+fn written_texts(value: &str, limit: Option<Limit>, write: WriteText) -> Result<Option<String>, String> {
     let json = |e: serde_json::Error| e.to_string();
     match value.as_bytes().first() {
         Some(b'"') => {
             let text: String = serde_json::from_str(value).map_err(json)?;
-            let written = write(&text)?;
+            let written = write(&text, limit)?;
             (written != text).then(|| serde_json::to_string(&written).map_err(json)).transpose()
         }
         Some(b'[') => {
             let items: Vec<&RawValue> = serde_json::from_str(value).map_err(json)?;
-            let written = items.iter().map(|item| written_texts(item.get(), write)).collect::<Result<Vec<_>, _>>()?;
+            let written = items.iter().map(|item| written_texts(item.get(), limit, write)).collect::<Result<Vec<_>, _>>()?;
             let changed = written.iter().any(Option::is_some);
             let items = items.iter().zip(written).map(|(item, written)| written.unwrap_or_else(|| item.get().to_owned())).collect::<Vec<_>>();
             Ok(changed.then(|| format!("[{}]", items.join(","))))
         }
-        _ => Ok(None),
+        _ => Ok(match limit.map(|limit| fit_json(value, limit)).transpose()? {
+            Some(Cow::Owned(value)) => Some(value),
+            _ => None,
+        }),
     }
 }
 
@@ -288,11 +293,7 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, form: &Form, mem
                         }
                     }
                     Rule::Text { limit, write } => {
-                        let why = |why: String| format!("the member {member} {why}");
-                        let value = value.unwrap_or("null");
-                        let fitted = limit.map_or(Ok(Cow::Borrowed(value)), |limit| fit_json(value, limit)).map_err(why)?;
-                        let written = written_texts(&fitted, *write).map_err(|e| format!("the member {member}: {e}"))?;
-                        if let Some(value) = written.or(matches!(fitted, Cow::Owned(_)).then(|| fitted.into_owned())) {
+                        if let Some(value) = written_texts(value.unwrap_or("null"), *limit, *write).map_err(|why| format!("the member {member} {why}"))? {
                             changed.push((i, member, RawValue::from_string(value).map_err(json)?));
                         }
                     }
@@ -1588,8 +1589,10 @@ mod tests {
         // A negative duration has its sign in front, which Postgres reads on no part.
         assert_eq!(sent(&rules, serde_json::json!({ "span": "-PT1H0.9S", "day": "-000043-03-15" })).unwrap(), r#"{"day":"0044-03-15 BC","span":"+0 mons +0 days -1:00:00.000000"}"#);
         assert_eq!(sent(&rules, serde_json::json!({ "span": null, "day": ["2026-12-29", null, "+010000-01-01"] })).unwrap(), r#"{"day":["2026-12-29",null,"10000-01-01"],"span":null}"#);
-        assert_eq!(sent(&rules, serde_json::json!({ "day": "tomorrow" })).unwrap_err(), r#"the parameter r: the member day: "tomorrow" is no date, as 2026-12-29 is"#);
+        assert_eq!(sent(&rules, serde_json::json!({ "day": "tomorrow" })).unwrap_err(), r#"the parameter r: the member day can't be sent: "tomorrow" is no date, as 2026-12-29 is"#);
         assert!(sent(&rules, serde_json::json!({ "span": "PT1.5H" })).is_err());
+        // The fraction a minute lends to is cut as the whole's, as the generated row's is, and a number is of seconds.
+        assert_eq!(sent(&rules, serde_json::json!({ "span": ["PT1M-0.9S", "90.500000000", 1.5] })).unwrap(), r#"{"span":["+0 mons +0 days +0:00:59.000000","+0 mons +0 days +0:01:30.000000",1.0]}"#);
         let rules = [("at", Rule::Text { limit, write: mysql_member::<Instant<0>> }), ("n", Rule::Digits { narrows: false }), ("n", Rule::Text { limit: None, write: mysql_member::<Decimal> })];
         assert_eq!(sent(&rules, serde_json::json!({ "at": "2026-12-29T23:59:59.9-05:00", "n": 1.5 })).unwrap(), r#"{"at":"2026-12-30 04:59:59+00:00","n":"1.5"}"#);
         // MySQL would take one with no offset for the session's own time, and a date's text for another day.
