@@ -211,19 +211,22 @@ codecs! {
     /// built, and Cargo merges the features of every crate in a build, so where another member of the
     /// workspace turns on a second crate, this says which one these queries use.
     RustCodecs {
-        decimal: RustDecimal { RustDecimal = "rust_decimal", BigDecimal = "bigdecimal" },
+        /// A `String` is the number's digits, with the zeros at its end.
+        decimal: RustDecimal { RustDecimal = "rust_decimal", BigDecimal = "bigdecimal", String = "String" },
         /// Postgres's `inet` and `cidr`.
         inet: RustInet { IpNetwork = "ipnetwork", IpNet = "ipnet" },
+        /// Each of these is a type of the library `dates` names where left out, and a `String` its ISO 8601
+        /// text, which needs no library. SQLite's is the text as stored.
+        date: RustDate { String = "String" },
+        time: RustTime { String = "String" },
+        datetime: RustDateTime { String = "String" },
+        instant: RustInstant { String = "String" },
+        zoned_datetime: RustZonedDateTime { String = "String" },
+        duration: RustDuration { String = "String" },
     } only {
         uuid: "a UUID is always a `uuid::Uuid` in Rust, so it takes no codec",
-        date: "Rust takes one library for every date and time: name it as `dates`",
-        time: "Rust takes one library for every date and time: name it as `dates`",
-        datetime: "Rust takes one library for every date and time: name it as `dates`",
-        instant: "Rust takes one library for every date and time: name it as `dates`",
-        zoned_datetime: "Rust takes one library for every date and time: name it as `dates`",
-        duration: "Rust takes one library for every date and time: name it as `dates`",
         bytes: "binary data is always a `Vec<u8>` in Rust, so it takes no codec",
-        set: "a SET is always a `String` in Rust, so it takes no codec",
+        set: "a SET is always a `Vec` of an enum of its labels in Rust, so it takes no codec",
         vector: "a vector takes no codec in Rust: it is a `Vec<f32>`, or on Postgres pgvector's own type with `reylo`'s `pgvector` feature",
         geometry: "a geometry is always its bytes in Rust, a `Vec<u8>`, so it takes no codec",
     } also {

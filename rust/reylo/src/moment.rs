@@ -43,6 +43,16 @@ pub(crate) fn clock_of(micros: i64) -> (u8, u8, u8, u32) {
     ((micros / 3_600_000_000) as u8, (micros / 60_000_000 % 60) as u8, (micros / 1_000_000 % 60) as u8, (micros % 1_000_000) as u32 * 1000)
 }
 
+/// How many digits a fraction of a second has: no more than it needs.
+pub(crate) const AS_NEEDED: u8 = u8::MAX;
+
+/// `.5`, a fraction of a second after its point, of so many digits, or of as many as it needs.
+pub(crate) fn fraction(nanos: u32, digits: u8) -> String {
+    let all = format!(".{nanos:09}");
+    let kept = if digits == AS_NEEDED { all.trim_end_matches('0') } else { &all[..=usize::from(digits.min(9))] };
+    if kept == "." { String::new() } else { kept.to_owned() }
+}
+
 impl Parts {
     /// Whether they are a date and a time of day there are. A time of day alone may be 24:00:00, and where `zeros`, as
     /// in MySQL, a date's month or day may be none.
@@ -70,9 +80,9 @@ impl Parts {
         Parts { date: Some(date_of(seconds.div_euclid(86_400))), clock: Some((hour, minute, second, clock.3)), east: Some(0) }
     }
 
-    /// Their text in ISO 8601: `2026-10-20T10:00:00.5+02:00`, its fraction without the zeros at its end, and a year
+    /// Their text in ISO 8601: `2026-10-20T10:00:00.5+02:00`, its fraction of `digits` digits ([`fraction`]), and a year
     /// outside 0 to 9999 with its sign and six digits. An instant in UTC ends with `z`, as `Z`.
-    pub(crate) fn iso(&self, z: &str) -> String {
+    pub(crate) fn iso(&self, z: &str, digits: u8) -> String {
         let mut out = String::with_capacity(32);
         if let Some((year, month, day)) = self.date {
             let _ = if (0..=9999).contains(&year) { write!(out, "{year:04}") } else { write!(out, "{year:+07}") };
@@ -80,7 +90,7 @@ impl Parts {
         }
         if self.clock.is_some() {
             out.push_str(if self.date.is_some() { "T" } else { "" });
-            self.push_clock(&mut out, 9);
+            self.push_clock(&mut out, digits);
         }
         match self.east {
             Some(0) => out.push_str(z),
@@ -91,29 +101,26 @@ impl Parts {
 
     /// Their text as Postgres and MySQL read it back, its fraction cut to the microsecond, where either would round one:
     /// `2026-10-20 10:00:00.5+02:00`, a year of more digits as it is, and one before 1 with ` BC` after it.
-    pub(crate) fn sql(&self) -> String {
+    #[cfg(feature = "postgres")]
+    pub(crate) fn sql(mut self) -> String {
         let mut out = String::with_capacity(32);
+        self.clock = self.clock.map(|(hour, minute, second, nanos)| (hour, minute, second, nanos / 1000 * 1000));
         let before = self.date.is_some_and(|(year, _, _)| year < 1);
         if let Some((year, month, day)) = self.date {
             let _ = write!(out, "{:04}-{month:02}-{day:02}", if before { 1 - year } else { year });
         }
         if self.clock.is_some() {
             out.push_str(if self.date.is_some() { " " } else { "" });
-            self.push_clock(&mut out, 6);
+            self.push_clock(&mut out, AS_NEEDED);
         }
         self.push_offset(&mut out);
         out.push_str(if before { " BC" } else { "" });
         out
     }
 
-    fn push_clock(&self, out: &mut String, digits: usize) {
+    fn push_clock(&self, out: &mut String, digits: u8) {
         let (hour, minute, second, nanos) = self.clock.unwrap_or_default();
-        let _ = write!(out, "{hour:02}:{minute:02}:{second:02}");
-        let fraction = format!("{nanos:09}");
-        let fraction = fraction[..digits].trim_end_matches('0');
-        if !fraction.is_empty() {
-            let _ = write!(out, ".{fraction}");
-        }
+        let _ = write!(out, "{hour:02}:{minute:02}:{second:02}{}", fraction(nanos, digits));
     }
 
     fn push_offset(&self, out: &mut String) {
@@ -127,6 +134,7 @@ impl Parts {
 }
 
 /// A crate's date or time, made of exactly the parts it has.
+#[cfg_attr(not(any(feature = "chrono", feature = "_time")), allow(dead_code))]
 pub(crate) trait Moment: Sized {
     fn of(parts: Parts) -> Option<Self>;
 }
@@ -279,7 +287,7 @@ pub(crate) fn duration((months, days, micros): (i32, i32, i64)) -> String {
     let of = |value: i64| if negative { i128::from(value).unsigned_abs() as i128 } else { value.into() };
     let (months, days, micros) = (of(months.into()), of(days.into()), of(micros));
     let mut out = String::from(if negative { "-P" } else { "P" });
-    let mut push = |out: &mut String, value: i128, unit: char| if value != 0 { let _ = write!(out, "{value}{unit}"); };
+    let push = |out: &mut String, value: i128, unit: char| if value != 0 { let _ = write!(out, "{value}{unit}"); };
     push(&mut out, months / 12, 'Y');
     push(&mut out, months % 12, 'M');
     push(&mut out, days, 'D');
@@ -428,12 +436,15 @@ mod tests {
     fn parts_are_written_as_they_are_read() {
         for text in ["2026-10-20", "-000043-03-15", "+5874897-12-31", "0000-01-01", "23:59:59.999999", "24:00:00", "10:00:00.5-03:30", "2026-10-20T10:00:00", "1879-12-31T16:07:02-07:52:58"] {
             let parts = iso(text).unwrap();
-            assert_eq!(parts.iso("Z"), text);
+            assert_eq!(parts.iso("Z", super::AS_NEEDED), text);
             assert!(parts.exist(false), "{text}");
+            #[cfg(feature = "postgres")]
             assert_eq!(iso(&parts.sql()), Some(parts), "{}", parts.sql());
         }
         let parts = iso("0044-03-15T00:30:00.1234567+01:00 BC").unwrap();
-        assert_eq!((parts.sql().as_str(), parts.utc().iso("Z").as_str()), ("0044-03-15 00:30:00.123456+01:00 BC", "-000043-03-14T23:30:00.1234567Z"));
+        assert_eq!((parts.utc().iso("Z", 9), parts.utc().iso("Z", 0)), ("-000043-03-14T23:30:00.123456700Z".into(), "-000043-03-14T23:30:00Z".into()));
+        #[cfg(feature = "postgres")]
+        assert_eq!(parts.sql(), "0044-03-15 00:30:00.123456+01:00 BC");
         for text in ["2026-02-29", "2026-00-10", "2026-13-01", "24:00:01", "10:60:00", "2026-10-20T24:00:00", "10:00:00+24:00"] {
             assert!(!iso(text).unwrap().exist(false), "{text}");
         }
@@ -442,7 +453,7 @@ mod tests {
 
     #[test]
     fn a_date_is_its_days_from_the_first() {
-        for (date, days) in [((1, 1, 1), 0), ((1970, 1, 1), 719_162), ((2000, 2, 29), 730_178), ((0, 12, 31), -1), ((-4713, 11, 24), -1_721_426), ((5_874_897, 12, 31), 2_145_761_624)] {
+        for (date, days) in [((1, 1, 1), 0), ((1970, 1, 1), 719_162), ((2000, 2, 29), 730_178), ((0, 12, 31), -1), ((-4713, 11, 24), -1_721_426), ((5_874_897, 12, 31), 2_145_762_067)] {
             assert_eq!((super::days(date), super::date_of(days)), (days, date));
         }
     }

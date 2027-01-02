@@ -19,7 +19,7 @@ use crate::names;
 use crate::{Dates, Decimals, Dialect, Driver, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
-use reylo_engine_core::config::{RustCodecs, RustDates};
+use reylo_engine_core::config::{RustCodecs, RustDates, RustDecimal};
 use reylo_engine_core::types::{BytesType, IntegerType, Kind, Slot, StringType, StructType, Type};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -51,9 +51,9 @@ pub enum Leaf {
     Document(TokenStream2),
     /// A value inside such JSON.
     Inside(documents::Reader),
-    /// A parameter bound through a wrapper of reylo's (`reylo::__private::PgCidr`) that declares the
-    /// parameter's own type around the field's value, where sqlx would declare another that the server
-    /// converts into it with a cast that changes the value.
+    /// A parameter bound through a wrapper of reylo's around the field's value: `reylo::__private::PgCidr`
+    /// declares the parameter's own type, where sqlx would declare another that the server converts into it
+    /// with a cast that changes the value, and `MySqlYears` refuses a date MySQL has none of.
     Declared(TokenStream2),
     /// A structured parameter (`::row(…)` or `::rows(…)`): serialized to UTF-8 JSON text and bound
     /// as one parameter via `reylo::__private::json_text`.
@@ -87,6 +87,17 @@ impl Codec {
 fn via_jiff(ty: TokenStream2) -> (TokenStream2, Leaf) {
     let codec = quote!(::reylo::__private::Jiff<#ty>);
     (ty, Leaf::Codec { ty: codec, ctor: quote!(::reylo::__private::Jiff) })
+}
+
+/// A value as its text, of the kind `of` (`reylo::__private::text`).
+fn in_text(of: TokenStream2) -> Leaf {
+    let text = quote!(::reylo::__private::text::InText);
+    Leaf::Codec { ty: quote!(#text<#of>), ctor: quote!(#text::<#of>::new) }
+}
+
+/// Whether `codec` is [`in_text`]'s.
+fn is_in_text(codec: &TokenStream2) -> bool {
+    codec.to_string().replace(' ', "").starts_with("::reylo::__private::text::InText")
 }
 
 /// An enum the module holds, as a column's or a parameter's value: its name in the module (a
@@ -212,13 +223,14 @@ impl Shape {
     pub fn owned_text(&self) -> Shape {
         match self {
             Shape::Option(s) => Shape::Option(Box::new(s.owned_text())),
-            _ => Shape::Leaf { ty: quote!(::std::string::String), leaf: Leaf::Plain, enumeration: None },
+            _ => Shape::Leaf { ty: quote!(::std::string::String), leaf: self.innermost().1.clone(), enumeration: None },
         }
     }
 
     /// Whether the value is one text, or one that may be null.
     pub fn is_text(&self) -> bool {
         match self {
+            Shape::Leaf { leaf: Leaf::Codec { ty, .. }, .. } => is_in_text(ty),
             Shape::Leaf { ty, leaf: Leaf::Plain, enumeration: None } => ty.to_string().replace(' ', "") == "::std::string::String",
             Shape::Option(s) => s.is_text(),
             _ => false,
@@ -724,7 +736,10 @@ impl Types {
         let (shape, borrowed) = if self.is_string(t) {
             (Shape::Leaf { ty: quote!(&'a str), leaf: Leaf::Plain, enumeration: None }, true)
         } else {
-            (self.param_value(t, label)?, false)
+            match self.param_value(t, label)? {
+                Shape::Leaf { leaf, enumeration: None, .. } if self.text_kind(t).is_some() => (Shape::Leaf { ty: quote!(&'a str), leaf, enumeration: None }, true),
+                shape => (shape, false),
+            }
         };
         (self.serialize, self.compares) = (serialize, compares);
         Ok((if nullable { Shape::Option(Box::new(shape)) } else { shape }, borrowed))
@@ -893,6 +908,9 @@ impl Types {
                 return Ok(Shape::Leaf { ty: { let i = &reference.ident; quote!(#i) }, leaf: Leaf::Label, enumeration: Some(reference) });
             }
         }
+        if let Some(of) = self.text_kind(t) {
+            return Ok(Shape::Leaf { ty: quote!(::std::string::String), leaf: in_text(of), enumeration: None });
+        }
         let (ty, leaf) = match self.dialect {
             Dialect::Postgres => self.postgres(t, label)?,
             Dialect::Sqlite => self.sqlite(t, label, at)?,
@@ -906,12 +924,41 @@ impl Types {
         };
         let leaf = match (at, leaf) {
             (Use::Param, Leaf::Plain) if self.dialect == Dialect::Postgres && !self.on_tokio() && t.label.as_deref() == Some("cidr") => Leaf::Declared(quote!(::reylo::__private::PgCidr)),
+            // MySQL takes a date of a year past its own for another value, with no error.
+            (Use::Param, Leaf::Plain) if self.dialect == Dialect::Mysql && matches!(t.kind, Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_)) => Leaf::Declared(quote!(::reylo::__private::MySqlYears)),
             (Use::Param | Use::StructField, Leaf::Exact) => Leaf::Plain,
             // Which holds sqlx's own decoders to the value. Reylo reads every value itself on tokio-postgres.
             (_, Leaf::Exact) if self.on_tokio() => Leaf::Plain,
             (_, other) => other,
         };
         Ok(Shape::Leaf { ty, leaf, enumeration: None })
+    }
+
+    /// The kind of text a value of `t` is (`reylo::__private::text`), where the project file asks for a `String` of
+    /// it: with the digits of a second the text always has, as TypeScript's, or 255 for those it needs.
+    fn text_kind(&self, t: &Type) -> Option<TokenStream2> {
+        let codecs = &self.codecs;
+        let (asked, name) = match &t.kind {
+            Kind::Enum(e) | Kind::Literal(e) => return self.text_kind(&e.ty),
+            Kind::Decimal(_) => (codecs.decimal == Some(RustDecimal::String), "Decimal"),
+            Kind::Date(_) => (codecs.date.is_some(), "Date"),
+            Kind::Time(time) => (codecs.time.is_some(), if time.offset { "TimeTz" } else { "Time" }),
+            Kind::DateTime(_) => (codecs.datetime.is_some(), "DateTime"),
+            Kind::Instant(_) => (codecs.instant.is_some(), "Instant"),
+            Kind::ZonedDateTime(_) => (codecs.zoned_datetime.is_some(), "Zoned"),
+            Kind::Duration(_) => (codecs.duration.is_some(), if self.dialect == Dialect::Mysql { "Span" } else { "Interval" }),
+            _ => return None,
+        };
+        let digits = match (name, self.dialect) {
+            ("Decimal" | "Date" | "TimeTz" | "Interval", _) => None,
+            ("Time", Dialect::Postgres) => Some(255),
+            // Six, so that two of them sort as their texts do.
+            (_, Dialect::Postgres) => Some(6),
+            _ => Some(t.second_digits().map_or(255, |digits| digits as u8)),
+        };
+        let (of, digits) = (format_ident!("{name}"), digits.map(proc_macro2::Literal::u8_unsuffixed));
+        let digits = digits.map(|digits| quote!(<#digits>));
+        asked.then(|| quote!(::reylo::__private::text::#of #digits))
     }
 
     fn is_set(&self, t: &Type) -> bool {
@@ -1218,6 +1265,15 @@ impl Types {
     /// `reylo::Exact`, which refuses a number.
     fn sqlite_date(&self, label: &str, declared: &str) -> Option<(TokenStream2, Leaf)> {
         let (chrono, time, jiff) = sqlite_date_types(declared)?;
+        let text = match jiff.to_string().as_str() {
+            "civil :: Date" => self.codecs.date.is_some(),
+            "civil :: Time" => self.codecs.time.is_some(),
+            "civil :: DateTime" => self.codecs.datetime.is_some(),
+            _ => self.codecs.instant.is_some(),
+        };
+        if text {
+            return Some((quote!(::std::string::String), Leaf::Plain));
+        }
         self.date_type(label, chrono, time, jiff, Leaf::Exact).ok()
     }
 
@@ -1653,11 +1709,10 @@ impl Types {
         if self.on_tokio() && sub.pg_binary(quote!(v)).1.to_string() == "v" {
             return Ok(Shape::Leaf { ty: range_ty, leaf: Leaf::Plain, enumeration: None });
         }
-        // Jiff's bounds need the same conversion inside a range as on their own.
         let sql_name = t.label.as_deref().unwrap_or("range");
         let builtin = matches!(sql_name, "int4range" | "int8range" | "numrange" | "daterange" | "tsrange" | "tstzrange");
-        let jiff = self.jiff && matches!(subtype.kind, Kind::Date(_) | Kind::DateTime(_) | Kind::Instant(_));
-        if builtin && !jiff {
+        // jiff's bounds and a text's need the same conversion inside a range as on their own.
+        if builtin && !matches!(sub.innermost().1, Leaf::Codec { .. }) {
             return Ok(Shape::Leaf {
                 ty: range_ty,
                 leaf: Leaf::Codec {
@@ -1667,7 +1722,7 @@ impl Types {
                 enumeration: None,
             });
         }
-        let wrapper = self.pg_range_wrapper(sql_name, builtin, &sub);
+        let wrapper = self.pg_range_wrapper(sql_name, &sub);
         Ok(Shape::Leaf {
             ty: range_ty,
             leaf: Leaf::Codec { ty: quote!(#wrapper), ctor: quote!(#wrapper) },
@@ -1800,7 +1855,7 @@ impl Types {
 
     /// The bounds go through their own codecs. Resolve only a user's range by name: even a
     /// temporary table can hide a built-in range type from an unqualified lookup.
-    fn pg_range_wrapper(&mut self, sql_name: &str, builtin: bool, sub: &Shape) -> Ident {
+    fn pg_range_wrapper(&mut self, sql_name: &str, sub: &Shape) -> Ident {
         if let Some(ident) = self.codec_wrappers.get(sql_name) {
             return ident.clone();
         }
@@ -1809,12 +1864,12 @@ impl Types {
         let asked = quoted(sql_name);
         let sub_ty = sub.ty();
         let pg = self.pg_types();
-        let (type_info, array_type_info, compatible) = if builtin {
-            let range = quote!(::reylo::__private::PgRangeCodec<<#sub_ty as ::reylo::__private::ViaTime>::Time>);
+        let (type_info, array_type_info, compatible) = if let Some((id, array)) = crate::tokio_postgres::ids(sql_name) {
+            let (oid, id, array) = (quote!(::reylo::sqlx::postgres::types::Oid), proc_macro2::Literal::u32_unsuffixed(id), proc_macro2::Literal::u32_unsuffixed(array));
             (
-                quote!(<#range as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::type_info()),
-                quote!(<#range as ::reylo::sqlx::postgres::PgHasArrayType>::array_type_info()),
-                quote!(<#range as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::compatible(ty)),
+                quote!(::reylo::sqlx::postgres::PgTypeInfo::with_oid(#oid(#id))),
+                quote!(::reylo::sqlx::postgres::PgTypeInfo::with_oid(#oid(#array))),
+                quote!(::reylo::__private::unwrap_domain(ty).oid() == ::core::option::Option::Some(#oid(#id))),
             )
         } else {
             (
@@ -1985,9 +2040,9 @@ impl Types {
     /// The function that writes the member or composite field `key` of `t`, of the Rust type `ty`, within what
     /// `t` holds, where the database would round a value past it, and an array of any number of dimensions where
     /// its lists make one.
-    fn fitted_writer(&mut self, t: &Type, key: &str, ty: &TokenStream2) -> Option<String> {
-        let (limit, nests) = (self.limit(t), self.nests(t));
-        if limit.is_none() && !nests {
+    fn fitted_writer(&mut self, t: &Type, key: &str, ty: &TokenStream2, nullable: bool) -> Option<String> {
+        let (limit, nests, texts) = (self.limit(t), self.nests(t), self.member_in_text(t, nullable));
+        if limit.is_none() && !nests && texts.is_none() {
             return None;
         }
         let write: syn::Path = syn::parse_str(self.field_wire(t).unwrap_or("::reylo::serde::Serialize::serialize")).ok()?;
@@ -1997,7 +2052,8 @@ impl Types {
         }
         let writer = format_ident!("__reylo_member_{}", self.codec_wrappers.len());
         let even = nests.then(|| quote!(::reylo::__private::even::<_, S::Error>(#key, value)?;));
-        let value = limit.map_or_else(|| quote!(value), |limit| quote!(&::reylo::__private::fit_member::<_, S::Error>(#key, #limit, value)?));
+        let value = texts.map_or_else(|| quote!(value), |texts| quote!(&#texts));
+        let value = limit.map_or_else(|| value.clone(), |limit| quote!(&::reylo::__private::fit_member::<_, S::Error>(#key, #limit, #value)?));
         self.items.push(quote! {
             fn #writer<S: ::reylo::serde::Serializer>(value: &#ty, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
                 #even
@@ -2006,6 +2062,31 @@ impl Types {
         });
         self.codec_wrappers.insert(kept, writer.clone());
         Some(writer.to_string())
+    }
+
+    /// A member's `value`, of a type with a text the project file asks for, as the codecs that write each one.
+    fn member_in_text(&mut self, t: &Type, nullable: bool) -> Option<TokenStream2> {
+        let mut of = t;
+        while let Kind::Array(a) = &of.kind {
+            of = &a.element.ty;
+        }
+        let bound = match &of.kind {
+            Kind::Range(r) | Kind::Multirange(r) => &r.subtype,
+            _ => of,
+        };
+        let ctor = match in_text(self.text_kind(bound)?) {
+            Leaf::Codec { ctor, .. } => ctor,
+            _ => return None,
+        };
+        let shape = self.value(t, &Place::new("member"), Use::StructField).ok()?;
+        let shape = if nullable { Shape::Option(Box::new(shape)) } else { shape };
+        let pg = self.pg_types();
+        let range = quote!(#pg::PgRange { start: v.start.map(#ctor), end: v.end.map(#ctor) });
+        Some(shape.map_leaves(quote!(::core::clone::Clone::clone(value)), &|v| match &of.kind {
+            Kind::Range(_) => quote!({ let v = #v; #range }),
+            Kind::Multirange(_) => quote!(#v.into_iter().map(|v| #range).collect::<::std::vec::Vec<_>>()),
+            _ => quote!(#ctor(#v)),
+        }))
     }
 
     /// The `reylo::__private::Limit` of a value of `t`, or of each element or bound of one: a decimal's digits, a
@@ -2080,7 +2161,7 @@ impl Types {
             attrs.push(quote!(skip_serializing_if = "::core::option::Option::is_none"));
         }
         let whole = self.of_whole_arrays(t).then(|| "::reylo::__private::whole_arrays".to_string());
-        if let Some(path) = whole.or_else(|| self.checked_writer(t, key, nullable)).or_else(|| self.fitted_writer(t, key, ty)).or_else(|| self.field_wire(t).map(String::from)) {
+        if let Some(path) = whole.or_else(|| self.checked_writer(t, key, nullable)).or_else(|| self.fitted_writer(t, key, ty, nullable)).or_else(|| self.field_wire(t).map(String::from)) {
             attrs.push(quote!(serialize_with = #path));
         }
         quote!(#[serde(#(#attrs),*)] pub #field: #ty)
@@ -3275,6 +3356,89 @@ mod tests {
         // The public constructor still infers Options for callers passing Default::default().
         let mut none = Types::new(Dialect::Postgres, Default::default(), Span::call_site(), false);
         assert!(none.column(&date, false, "day").err().unwrap().to_string().contains("enable reylo's jiff, time or chrono feature"));
+    }
+
+    #[test]
+    fn a_kind_the_project_asks_a_string_of_is_its_text_in_every_place() {
+        use reylo_engine_core::config::{RustDate, RustDateTime, RustDuration, RustInstant, RustTime, RustZonedDateTime};
+        use reylo_engine_core::types::{DateTimeType, Field, RangeType, Slot, StructType, TimeType};
+        let codecs = RustCodecs {
+            decimal: Some(RustDecimal::String),
+            date: Some(RustDate::String),
+            time: Some(RustTime::String),
+            datetime: Some(RustDateTime::String),
+            instant: Some(RustInstant::String),
+            zoned_datetime: Some(RustZonedDateTime::String),
+            duration: Some(RustDuration::String),
+            ..Default::default()
+        };
+        let normal = |t: TokenStream2| t.to_string().replace(' ', "").replace("::reylo::__private::text::", "");
+        let kind = |kind: Kind, name: &str| Type::new(kind).named(name);
+        let (stamp, milli) = (DateTimeType::default(), DateTimeType { tick: Some("1/1000".into()), ..Default::default() });
+        // No library is on, and one that is gives way to a kind's own codec.
+        for jiff in [false, true] {
+            let asked = Features { codecs, jiff, ..Options::default().into() };
+            for (dialect, t, of) in [
+                (Dialect::Postgres, kind(Kind::Decimal(Default::default()), "numeric"), "Decimal"),
+                (Dialect::Postgres, kind(Kind::Date(Default::default()), "date"), "Date"),
+                (Dialect::Postgres, kind(Kind::Time(Default::default()), "time"), "Time<255>"),
+                (Dialect::Postgres, kind(Kind::Time(TimeType { offset: true, ..Default::default() }), "timetz"), "TimeTz"),
+                (Dialect::Postgres, kind(Kind::DateTime(milli.clone()), "timestamp"), "DateTime<6>"),
+                (Dialect::Postgres, kind(Kind::Instant(Default::default()), "timestamptz"), "Instant<6>"),
+                (Dialect::Postgres, kind(Kind::Duration(reylo_engine_core::types::DurationType { max: None, tick: None, infinity: false }), "interval"), "Interval"),
+                (Dialect::Mysql, kind(Kind::DateTime(milli.clone()), "datetime"), "DateTime<3>"),
+                (Dialect::Mysql, kind(Kind::Duration(reylo_engine_core::types::DurationType { max: None, tick: Some("1".into()), infinity: false }), "time"), "Span<0>"),
+                (Dialect::Sqlserver, kind(Kind::DateTime(DateTimeType { tick: Some("1/300".into()), ..stamp.clone() }), "datetime"), "DateTime<3>"),
+                (Dialect::Sqlserver, kind(Kind::ZonedDateTime(Default::default()), "datetimeoffset"), "Zoned<255>"),
+            ] {
+                let mut types = Types::with_features(dialect, asked, Span::call_site(), false);
+                let column = types.column(&t, false, "c").unwrap();
+                assert_eq!((normal(column.ty()), normal(column.decode_ty())), ("::std::string::String".into(), format!("InText<{of}>")));
+                let (param, borrowed) = types.param(&t, true, "p").unwrap();
+                assert_eq!((normal(param.ty()), borrowed, param.is_text()), ("::core::option::Option<&'astr>".into(), true, true));
+                assert!(normal(param.encode(quote!(&self.p))).contains(&format!("InText::<{of}>::new(::core::clone::Clone::clone(v))")));
+                assert_eq!(normal(param.owned_text().decode_ty()), format!("::core::option::Option<InText<{of}>>"));
+                assert!(types.serialize && types.compares);
+            }
+            // ClickHouse's text has no codec of its own.
+            let mut types = Types::with_features(Dialect::Clickhouse, asked, Span::call_site(), false);
+            let (param, borrowed) = types.param(&kind(Kind::Date(Default::default()), "Date"), false, "p").unwrap();
+            assert_eq!((normal(param.ty()), borrowed), ("&'astr".into(), true));
+            assert_eq!(normal(types.column(&kind(Kind::Instant(Default::default()), "DateTime"), false, "c").unwrap().decode_ty()), "::std::string::String");
+            // SQLite's is the text as stored, and a parameter still says what it is sent as.
+            let mut types = Types::with_features(Dialect::Sqlite, asked, Span::call_site(), false);
+            let declared = Type::union(vec![Type::integer(64), Type::double(), Type::string()]).named("DATETIME");
+            assert_eq!(normal(types.column(&declared, false, "c").unwrap().decode_ty()), "::std::string::String");
+            assert!(types.param(&declared, false, "p").is_err());
+        }
+        // A kind left out keeps its library.
+        let some = Features { codecs: RustCodecs { instant: codecs.instant, ..Default::default() }, jiff: true, ..Options::default().into() };
+        assert_eq!(column_with(Dialect::Postgres, some, &kind(Kind::Date(Default::default()), "date")).unwrap().0, "::reylo::__private::jiff::civil::Date");
+        assert!(column_with(Dialect::Postgres, some, &kind(Kind::Decimal(Default::default()), "numeric")).unwrap_err().ends_with("enable reylo's rust_decimal or bigdecimal feature"));
+
+        // An array's elements, a range's bounds and a row's members go through the same codecs.
+        let asked = Features { codecs, ..Options::default().into() };
+        let mut types = Types::with_features(Dialect::Postgres, asked, Span::call_site(), false);
+        let instant = kind(Kind::Instant(Default::default()), "timestamptz");
+        let days = Type::array(Slot::nullable(kind(Kind::Date(Default::default()), "date"))).named("_date");
+        assert_eq!(normal(types.column(&days, false, "c").unwrap().decode_ty()), "::std::vec::Vec<::core::option::Option<InText<Date>>>");
+        let during = kind(Kind::Range(RangeType { subtype: Box::new(instant.clone()) }), "tstzrange");
+        let price = Type::new(Kind::Decimal(Default::default())).with_scale(6, 2).named("numeric");
+        let field = |name: &str, ty: &Type, nullable: bool| Field::new(name, ty.clone(), nullable);
+        let row = Type::new(Kind::Struct(StructType { fields: vec![field("at", &instant, true), field("days", &days, false), field("during", &during, false), field("price", &price, false)], patterns: vec![], extra: None }));
+        types.param(&row, false, "input").unwrap();
+        let all: String = types.finish(&BTreeSet::new()).unwrap().items.iter().map(|t| normal(t.clone())).collect();
+        for part in [
+            "pubat:::core::option::Option<::std::string::String>",
+            "::core::option::Option::Some(InText::<Instant<6>>::new(v))",
+            "::core::option::Option::Some(InText::<Date>::new(v))",
+            "start:v.start.map(InText::<Instant<6>>::new)",
+            "Limit::Digits{precision:6u32,scale:2i32},&InText::<Decimal>::new(::core::clone::Clone::clone(value)))",
+            "Oid(3910)",
+            "Oid(3911)",
+        ] {
+            assert!(all.contains(part), "{part} in {all}");
+        }
     }
 
     #[test]

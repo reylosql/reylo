@@ -6,6 +6,8 @@
 //! doesn't hold, cuts a decimal and reads a date out of its range as another, all with no error. So each value
 //! is held to its type first.
 
+use crate::moment::{self, clock_of, date_of, Parts};
+use crate::text::{plain, What};
 use crate::{BoxError, UnexpectedRow};
 use ::clickhouse::query::BytesCursor;
 use ::clickhouse::types::{Int256, UInt256};
@@ -634,13 +636,23 @@ impl ChRead for f32 {
 }
 
 impl ChRead for String {
-    /// An Enum's label too: one of a single label is text.
+    /// An Enum's label too, since one of a single label is text, and the text of a decimal, a date or a time where
+    /// the project file asks for it (`crate::text`).
     fn takes(ty: &Ty) -> bool {
-        matches!(ty, Ty::String | Ty::Enum { .. })
+        matches!(ty, Ty::String | Ty::Enum { .. } | Ty::Decimal { .. } | Ty::Date { .. } | Ty::Instant { .. })
     }
     fn read(ty: &Ty, input: &mut Input<'_>) -> Read<Self> {
         match ty {
             Ty::Enum { wide, labels } => label(*wide, labels, input).map(String::from),
+            // Without the zeros at its end, as ClickHouse writes one.
+            Ty::Decimal { .. } => digits(ty, input).map(|digits| if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.').to_owned() } else { digits }),
+            Ty::Date { .. } => days(ty, input).map(|days| Parts { date: Some(date_of(i64::from(days) + DAY_1970)), ..Parts::default() }.iso("", 0)),
+            Ty::Instant { digits, .. } => {
+                let (seconds, nanos) = instant(ty, input)?;
+                let (hour, minute, second, _) = clock_of(seconds.rem_euclid(86_400) * 1_000_000);
+                let at = Parts { date: Some(date_of(seconds.div_euclid(86_400) + DAY_1970)), clock: Some((hour, minute, second, nanos)), east: Some(0) };
+                Ok(at.iso("Z", digits.unwrap_or(0) as u8))
+            }
             _ => input.text().map(String::from),
         }
     }
@@ -692,7 +704,6 @@ impl ChRead for ::uuid::Uuid {
 }
 
 /// A decimal's digits, or a whole number's.
-#[cfg(any(feature = "rust_decimal", feature = "bigdecimal"))]
 fn digits(ty: &Ty, input: &mut Input<'_>) -> Read<String> {
     let (bits, signed, scale) = match *ty {
         Ty::Decimal { precision, scale } => (decimal_bits(precision), true, scale as usize),
@@ -908,6 +919,20 @@ impl ChWrite for str {
             Ty::String => out.string(self),
             Ty::Enum { labels, .. } if labels.iter().any(|(_, label)| label == self) => out.string(self),
             Ty::Enum { labels, .. } => Err(format!("{self:?} is none of {}", labels.iter().map(|(_, label)| format!("{label:?}")).collect::<Vec<_>>().join(", ")).into()),
+            Ty::Decimal { precision, scale } => {
+                let digits = plain(self, 76)?;
+                crate::fit::digits(&digits, *precision, *scale as i32).map_err(|why| format!("it {why}"))?;
+                out.plain(&digits)
+            }
+            Ty::Date { .. } => {
+                let parts = What::Date.parts(self, false)?;
+                write_date(parts.date.map_or(0, |date| moment::days(date) - DAY_1970), parts.iso("", 0), ty, out)
+            }
+            Ty::Instant { .. } => {
+                let parts = What::Instant.parts(self, false)?;
+                let seconds = parts.date.map_or(0, |date| moment::days(date) - DAY_1970) * 86_400 + parts.micros() / 1_000_000;
+                write_instant((seconds, parts.clock.map_or(0, |clock| clock.3)), self, ty, out)
+            }
             _ => none_of(self, ty),
         }
     }
@@ -1160,8 +1185,10 @@ pub fn takes_variant(ty: &Ty, members: &[Field]) -> bool {
 
 // --- Dates and times ----------------------------------------------------------------------------------------
 
+/// 1970-01-01, as its days from 0001-01-01.
+const DAY_1970: i64 = 719_162;
+
 /// The seconds from 1970, and the nanoseconds past them, of an instant.
-#[cfg(any(feature = "chrono", feature = "_time"))]
 fn instant(ty: &Ty, input: &mut Input<'_>) -> Read<(i64, u32)> {
     let Ty::Instant { digits, .. } = *ty else { return mistaken(ty) };
     let Some(digits) = digits else { return Ok((u32::from_le_bytes(input.bytes()?).into(), 0)) };
@@ -1170,7 +1197,6 @@ fn instant(ty: &Ty, input: &mut Input<'_>) -> Read<(i64, u32)> {
 }
 
 /// The days from 1970 of a date.
-#[cfg(any(feature = "chrono", feature = "_time"))]
 fn days(ty: &Ty, input: &mut Input<'_>) -> Read<i32> {
     match ty {
         Ty::Date { wide: true } => input.bytes().map(i32::from_le_bytes),
@@ -1181,13 +1207,10 @@ fn days(ty: &Ty, input: &mut Input<'_>) -> Read<i32> {
 
 /// The range of dates and times that every server since 25.11 reads as they are written. A later one holds more
 /// in a `Date32` and a `DateTime64`, and an earlier one would read those as others.
-#[cfg(any(feature = "chrono", feature = "_time"))]
 const EVERY_SERVERS: &str = "from 1900 to 2299, which every ClickHouse since 25.11 reads as written";
-#[cfg(any(feature = "chrono", feature = "_time"))]
 const YEARS: std::ops::RangeInclusive<i64> = -25_567..=120_529;
 
 /// Writes the date `days` from 1970.
-#[cfg(any(feature = "chrono", feature = "_time"))]
 fn write_date(days: i64, text: impl fmt::Display, ty: &Ty, out: &mut Text) -> Checked {
     match ty {
         Ty::Date { wide: false } if !(0..=65_535).contains(&days) => Err(format!("{text} is no Date, which holds 1970-01-01 to 2149-06-06").into()),
@@ -1198,7 +1221,6 @@ fn write_date(days: i64, text: impl fmt::Display, ty: &Ty, out: &mut Text) -> Ch
 }
 
 /// Writes an instant as its seconds from 1970, which no time zone changes, cut to the digits its type keeps.
-#[cfg(any(feature = "chrono", feature = "_time"))]
 fn write_instant((seconds, nanos): (i64, u32), text: impl fmt::Display, ty: &Ty, out: &mut Text) -> Checked {
     let Ty::Instant { digits, utc } = *ty else { return Err(format!("an instant is no value of its type ({ty:?})").into()) };
     // Ten digits, since ClickHouse may read fewer as a date.

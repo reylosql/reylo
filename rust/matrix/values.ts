@@ -99,6 +99,8 @@ export const postgres: Record<string, Case> = {
   tsrange: { type: "tsrange", values: ["[2026-01-01,2026-02-01]", "[-infinity,infinity]"] },
   tstzrange: { type: "tstzrange", values: ["[2026-01-01 00:00+00,2026-02-01 00:00+00)", "(,2026-01-01 00:00+00)", "empty"] },
   int4multirange: { type: "int4multirange", values: ["{[1,3),[5,8)}", "{}"], through: "array(select unnest(v))", pass: { member: "v.clone().into_iter().flatten().collect()", built: "v.clone()" } },
+  tstzmultirange: { type: "tstzmultirange", values: ["{[2026-01-01 00:00+00,2026-02-01 00:00+00),[2027-01-01 00:00+00,)}"], through: "array(select unnest(v))", pass: { member: "v.clone().into_iter().flatten().collect()", built: "v.clone()" } },
+  nummultirange: { type: "nummultirange", values: ["{[1.50,2.25],(3,)}"], through: "array(select unnest(v))", pass: { member: "v.clone().into_iter().flatten().collect()", built: "v.clone()" } },
   numeric_domain: { type: "price", values: ["1.50"] },
   timestamptz_domain: { type: "stamp", values: ["2026-02-03 04:05:06+00", "infinity"] },
   interval_domain: { type: "span", values: ["1 day"] },

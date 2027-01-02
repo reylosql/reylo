@@ -1102,7 +1102,7 @@ mod tests {
             assert_eq!(&text[e.start..e.end], kind);
         }
         // Another key's suggestions are the kinds that take a type.
-        for (language, takes, not) in [("js", "zoned_datetime", "uuid"), ("go", "uuid", "bytes"), ("rust", "dates", "duration")] {
+        for (language, takes, not) in [("js", "zoned_datetime", "uuid"), ("go", "uuid", "bytes"), ("rust", "duration", "bytes")] {
             let e = parse(&format!("{language}:\n  codecs:\n    interval: x\n")).unwrap_err();
             assert!(e.message.contains(&format!("`{takes}`")) && !e.message.contains(&format!("`{not}`")), "{}", e.message);
         }
@@ -1134,13 +1134,14 @@ mod tests {
             assert_eq!(parse(&format!("rust:\n  codecs:\n    dates: {text}\n")).unwrap().rust.codecs.dates, Some(dates));
         }
         assert_eq!(parse("rust:\n  codecs: { decimal: rust_decimal, inet: ipnetwork }\n").unwrap().rust.codecs, RustCodecs { decimal: Some(RustDecimal::RustDecimal), inet: Some(RustInet::IpNetwork), ..Default::default() });
+        assert_eq!(parse("rust:\n  codecs: { dates: jiff, instant: String, decimal: String }\n").unwrap().rust.codecs, RustCodecs { dates: Some(RustDates::Jiff), instant: Some(RustInstant::String), decimal: Some(RustDecimal::String), ..Default::default() });
         assert_eq!(serde_json::to_value(parse("rust:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
         // No path to a type of the project's own, and no family of another language's.
         for (text, says) in [
             ("dates: crate::Day", "unknown variant `crate::Day`, expected one of `jiff`, `chrono`, `time`"),
-            ("decimal: rust_decimal::Decimal", "unknown variant `rust_decimal::Decimal`, expected `rust_decimal` or `bigdecimal`"),
+            ("decimal: rust_decimal::Decimal", "unknown variant `rust_decimal::Decimal`, expected one of `rust_decimal`, `bigdecimal`, `String`"),
             ("uuid: crate::Key", "a UUID is always a `uuid::Uuid` in Rust, so it takes no codec"),
-            ("instant: jiff", "Rust takes one library for every date and time: name it as `dates`"),
+            ("instant: jiff", "unknown variant `jiff`, expected `String`"),
             ("interval: jiff", "unknown field `interval`"),
         ] {
             let e = parse(&format!("rust:\n  codecs:\n    {text}\n")).unwrap_err();

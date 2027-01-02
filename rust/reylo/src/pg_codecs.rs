@@ -17,7 +17,7 @@ macro_rules! on_sqlx {
         const _: () = {
             use crate::sqlx::postgres::{PgValueFormat, PgValueRef, Postgres};
             impl<'r, $($generic)*> crate::sqlx::Decode<'r, Postgres> for $ty {
-                fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+                fn decode(value: PgValueRef<'r>) -> Result<Self, crate::BoxError> {
                     match value.format() {
                         PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 0),
                         PgValueFormat::Text => {
@@ -50,11 +50,11 @@ macro_rules! on_sqlx {
                 }
                 fn array_compatible(ty: &PgTypeInfo) -> bool {
                     let ty = unwrap_domain(ty);
-                    Named::is_array(&$ty_is, $array, ty) || matches!(ty.kind(), PgTypeKind::Array(of) if Self::compatible(of))
+                    Named::is_array(&$ty_is, $array, ty) || matches!(ty.kind(), PgTypeKind::Array(of) if <Self as Type<Postgres>>::compatible(of))
                 }
             }
             impl<$($generic)*> Encode<'_, Postgres> for $ty {
-                fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+                fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, crate::BoxError> {
                     self.write_pg(PgType::OTHER, buf).map(|()| IsNull::No)
                 }
             }

@@ -397,14 +397,15 @@ Typed arrays and addresses turn into objects in JSON. To send one, spread the ar
 
 ## `rust.codecs` [preview]
 
-The Rust library for each family of values, in results and parameters:
+The Rust type for each family of values, in results and parameters:
 
 ```yaml title=".reylo.yaml"
 rust:
   codecs:
     dates: chrono  # or jiff, time
-    decimal: bigdecimal  # or rust_decimal
+    decimal: bigdecimal  # or rust_decimal, String
     inet: ipnet  # or ipnetwork
+    instant: String  # or the type from `dates` if left out
 ```
 
 Each family covers these types:
@@ -412,10 +413,33 @@ Each family covers these types:
 | Family | Types |
 | --- | --- |
 | `dates` | dates, times, timestamps, and ranges of them, plus intervals with `jiff` |
-| `decimal` | `numeric` in Postgres, `DECIMAL` in MySQL |
+| `decimal` | `numeric` in Postgres, `DECIMAL` in MySQL, `Decimal` in ClickHouse, every decimal and money type in SQL Server |
 | `inet` | `inet` and `cidr` in Postgres |
 
 A library also needs its [feature](/docs/rust#install) in `Cargo.toml`. If the feature is off, a query that reads such a value fails to compile. Families you leave out use the library your crate turns on.
+
+One kind of date or time can be a `String` instead. Its own key wins over `dates`:
+
+| Family | Types |
+| --- | --- |
+| `date` | `date` |
+| `time` | `time` and `timetz` in Postgres, `time` in SQL Server |
+| `datetime` | `timestamp` in Postgres, `DATETIME` in MySQL, `datetime2`, `datetime`, and `smalldatetime` in SQL Server |
+| `instant` | `timestamptz` in Postgres, `TIMESTAMP` in MySQL, `DateTime` and `DateTime64` in ClickHouse |
+| `zoned_datetime` | `datetimeoffset` in SQL Server |
+| `duration` | `interval` in Postgres, `TIME` in MySQL |
+
+A `String` is the same text TypeScript gets, and needs no library. So it holds the values a library's type rejects, such as `infinity` or a numeric's `NaN`:
+
+```rust title="src/main.rs"
+let event = get_event::Query { since: "2026-12-29T10:11:12Z" }.run(&pool).await?;
+
+event.starts_at; // "2026-12-30T08:00:00.000000Z"
+event.length;    // "PT1H30M"
+event.price;     // "12.50"
+```
+
+A parameter takes the same text as a `&str`. Any other text is an error before the query is sent, and a time finer than the database keeps is cut to its precision. In SQLite, the text is the one the column stores.
 
 </Rust>
 

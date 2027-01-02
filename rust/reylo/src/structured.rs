@@ -959,6 +959,20 @@ mod pg_types {
         value.serialize_wire(serializer)
     }
 
+    /// An interval's months, days and microseconds as Postgres reads them in any session.
+    pub(crate) fn interval_text((months, days, microseconds): (i32, i32, i64)) -> String {
+        // What Postgres 17 and later hold `-infinity` as, whose parts it doesn't read back.
+        if (months, days, microseconds) == (i32::MIN, i32::MIN, i64::MIN) {
+            return "-infinity".into();
+        }
+        let abs = microseconds.unsigned_abs();
+        // Explicit signs on every component ensure Postgres parses each part with its own sign
+        // under every IntervalStyle (including `sql_standard`).
+        let sign = if microseconds < 0 { "-" } else { "+" };
+        let (secs, us) = (abs / 1_000_000, abs % 1_000_000);
+        format!("{months:+} mons {days:+} days {sign}{}:{:02}:{:02}.{us:06}", secs / 3600, secs / 60 % 60, secs % 60)
+    }
+
     /// The types each driver's queries have of their own, of the same fields ([`crate::pg_types`]).
     macro_rules! pg_values {
         ($driver:ident, $($types:tt)*) => {
@@ -970,20 +984,7 @@ mod pg_types {
 
                 impl Wire<PgWire> for PgInterval {
                     fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                        // What Postgres 17 and later hold `-infinity` as, whose parts it doesn't read back.
-                        if (self.months, self.days, self.microseconds) == (i32::MIN, i32::MIN, i64::MIN) {
-                            return serializer.serialize_str("-infinity");
-                        }
-                        let abs = self.microseconds.unsigned_abs();
-                        // Explicit signs on every component ensure Postgres parses each part with its own sign
-                        // under every IntervalStyle (including `sql_standard`).
-                        let sign = if self.microseconds < 0 { "-" } else { "+" };
-                        let secs = abs / 1_000_000;
-                        let us = abs % 1_000_000;
-                        let hours = secs / 3600;
-                        let mins = (secs / 60) % 60;
-                        let sec = secs % 60;
-                        serializer.serialize_str(&format!("{:+} mons {:+} days {sign}{hours}:{mins:02}:{sec:02}.{us:06}", self.months, self.days))
+                        serializer.serialize_str(&interval_text((self.months, self.days, self.microseconds)))
                     }
                 }
 
@@ -1301,6 +1302,8 @@ mod pg_types {
     }
 }
 
+#[cfg(feature = "postgres")]
+pub(crate) use pg_types::interval_text;
 #[cfg(feature = "postgres")]
 pub use pg_types::{
     pg_hex_wire, pg_int2vector_wire, pg_multirange_wire, pg_oidvector_wire, PgHexWire, PgInt2VectorWire, PgMultirangeWire, PgOidVectorWire, PgRangeText,

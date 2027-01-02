@@ -1,7 +1,10 @@
 // Every kind of value, in every place a statement can hold one, read and written through the Rust that Reylo
 // generates, on a live database, and compared with the text the database gives for what it holds.
 //
-//   node rust/matrix/matrix.ts <postgres|mysql|sqlite> [--chrono] [--sqlx 0.8 | --tokio-postgres] [--bless]
+//   node rust/matrix/matrix.ts <postgres|mysql|sqlite> [--chrono | --text] [--sqlx 0.8 | --tokio-postgres] [--bless]
+//
+// With --text, each decimal, date and time is a `String`, with no library of them on, and is held to the text
+// TypeScript gives for the value too.
 //
 // REYLO_TEST_PG and REYLO_TEST_MYSQL name the servers, on which it makes a database `rust_matrix`, and
 // REYLO_ENGINE_PATH the reylo binary, else target/debug/reylo. MySQL's client is the one in MYSQL_CONTAINER,
@@ -18,25 +21,31 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { readDate, readInterval, readTimestamp, readTimestamptz } from "../../src/values.ts";
+import { hasText, project } from "./texts.ts";
 import { mysql, postgres, postgresTypes, sqlite, type Case } from "./values.ts";
 
 const root = path.resolve(import.meta.dirname, "../..");
 const [dialect, ...flags] = process.argv.slice(2);
-const chrono = flags.includes("--chrono"), bless = flags.includes("--bless");
+const chrono = flags.includes("--chrono"), asText = flags.includes("--text"), bless = flags.includes("--bless");
 const sqlx = flags.includes("--sqlx") ? flags[flags.indexOf("--sqlx") + 1]! : "0.9";
 const tokio = flags.includes("--tokio-postgres"), driver = tokio ? "tokio-postgres 0.7" : `sqlx ${sqlx}`;
 const all = { postgres, mysql, sqlite }[dialect ?? ""];
 if (!all) throw new Error("name a database: postgres, mysql or sqlite");
 if (tokio && dialect !== "postgres") throw new Error("tokio-postgres is Postgres's driver");
 // What a query goes through on sqlx, which has no multiranges, tokio-postgres reads as it is.
-const cases: Record<string, Case> = tokio ? Object.fromEntries(Object.entries(all).map(([k, c]) => [k, c.through ? { ...c, through: undefined, pass: undefined } : c])) : all;
-const name = `${dialect}${tokio ? "-tokio" : ""}-${chrono ? "chrono" : "jiff"}`;
+const every: Record<string, Case> = tokio ? Object.fromEntries(Object.entries(all).map(([k, c]) => [k, c.through ? { ...c, through: undefined, pass: undefined } : c])) : all;
+// A parameter borrows a text, but no range of them. SQLite's is the text as stored.
+const ofText = (c: Case): Case => (/range$/.test(c.type) ? c : { ...c, pass: { param: "&v", ...c.pass }, ...(c.shown && { shown: c.values.map((v) => (v.startsWith("'") ? v.slice(1, -1) : "")) }) });
+const cases = asText ? Object.fromEntries(Object.entries(every).filter(([, c]) => hasText(c.type)).map(([k, c]) => [k, ofText(c)])) : every;
+const name = `${dialect}${tokio ? "-tokio" : ""}-${asText ? "text" : chrono ? "chrono" : "jiff"}`;
 const app = path.join(root, "target", "rust-matrix", `${name}-${tokio ? "0.7" : sqlx}`);
 const reylo = process.env.REYLO_ENGINE_PATH ?? path.join(root, "target/debug/reylo");
 rmSync(path.join(app, "sql"), { recursive: true, force: true });
 for (const dir of ["sql/nested", "src"]) mkdirSync(path.join(app, dir), { recursive: true });
 // The arrays of more than one dimension, in a project of their own that types them so.
-writeFileSync(path.join(app, "sql/nested/.reylo.yaml"), "allow_nested_arrays: true\n");
+writeFileSync(path.join(app, "sql/nested/.reylo.yaml"), asText ? project("allow_nested_arrays: true\n") : "allow_nested_arrays: true\n");
+if (asText) writeFileSync(path.join(app, ".reylo.yaml"), project());
 
 // The database: a table for each type, with a row for each value.
 const quote = (text: string) => `'${text.replaceAll("'", "''")}'`;
@@ -71,6 +80,24 @@ if (dialect === "postgres") {
   const db = new DatabaseSync(path.join(app, "matrix.db"));
   for (const statement of setup) db.exec(statement);
   db.close();
+}
+
+// The text TypeScript gives for each value, from the database's own.
+const shownAs = new Map<string, string[]>();
+if (asText && dialect !== "sqlite") {
+  const on = (sql: string) => {
+    const server = new URL(url), container = process.env.MYSQL_CONTAINER;
+    const client = dialect === "postgres" ? ["psql", url, "-At", "-q", "-c", sql] : [...(container ? ["docker", "exec", "-i", container, "mysql", "-uroot"] : ["mysql", "-h", server.hostname, "-P", server.port, "-uroot"]), "-N", "-B", "rust_matrix", "-e", `set time_zone = '+00:00'; ${sql}`];
+    return execFileSync(client[0]!, client.slice(1), { encoding: "utf8" }).trimEnd().split("\n");
+  };
+  const readers: [RegExp, (text: string) => unknown][] = dialect === "postgres"
+    ? [[/^(?:timestamptz|stamp)/, readTimestamptz], [/^timestamp/, readTimestamp], [/^date/, readDate], [/^(?:interval|span)/, readInterval], [/./, (text) => text]]
+    : [[/^timestamp/, (text) => `${text.replace(" ", "T")}Z`], [/^datetime/, (text) => text.replace(" ", "T")], [/./, (text) => text]];
+  for (const [k, c] of Object.entries(cases)) {
+    if (c.from || /range$/.test(c.type)) continue;
+    const reader = readers.find(([type]) => type.test(c.type))![1];
+    shownAs.set(k, on(`select ${dialect === "postgres" ? "v::text" : "cast(v as char)"} from t_${k} order by id`).map((text) => String(reader(text))));
+  }
 }
 
 // A statement for each place, each a file of its own.
@@ -122,8 +149,8 @@ for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${s
 
 // The crate, whose features pick the Rust types: cargo names them only for one with a program.
 writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
-const libraries = chrono ? ["chrono", "bigdecimal", "ipnet"] : ["jiff", "rust_decimal", "ipnetwork"];
-const features = [tokio ? "tokio_postgres_0_7" : `sqlx_${sqlx.replace(".", "_")}`, dialect!, "macros", "uuid", ...(dialect === "postgres" ? [...libraries, "mac_address", "bit-vec", "pgvector"] : libraries.slice(0, 2))];
+const libraries = asText ? ["ipnetwork"] : chrono ? ["chrono", "bigdecimal", "ipnet"] : ["jiff", "rust_decimal", "ipnetwork"];
+const features = [tokio ? "tokio_postgres_0_7" : `sqlx_${sqlx.replace(".", "_")}`, dialect!, "macros", "uuid", ...(dialect === "postgres" ? [...libraries, "mac_address", "bit-vec", "pgvector"] : libraries.filter((library) => library !== "ipnetwork" && library !== "ipnet"))];
 writeFileSync(
   path.join(app, "Cargo.toml"),
   `[package]
@@ -135,10 +162,10 @@ edition = "2021"
 
 [dependencies]
 reylo = { path = ${JSON.stringify(path.join(root, "rust/reylo"))}, default-features = false, features = ${JSON.stringify(features)} }
-${tokio ? 'tokio-postgres = "0.7"' : `sqlx = { version = "${sqlx}", default-features = false, features = ${JSON.stringify([dialect, "runtime-tokio", "json", "uuid", ...(sqlx === "0.8" ? ["time", ...(chrono ? ["chrono"] : [])] : [])])} }`}
+${tokio ? 'tokio-postgres = "0.7"' : `sqlx = { version = "${sqlx}", default-features = false, features = ${JSON.stringify([dialect, "runtime-tokio", "json", "uuid", ...(sqlx === "0.8" && !asText ? ["time", ...(chrono ? ["chrono"] : [])] : [])])} }`}
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-${dialect === "postgres" ? 'pgvector = { version = "0.4", features = ["halfvec"] }\n' : ""}${chrono ? "" : 'jiff = { version = "1", default-features = false, features = ["std"] }\n'}`,
+${dialect === "postgres" ? 'pgvector = { version = "0.4", features = ["halfvec"] }\n' : ""}${chrono || asText ? "" : 'jiff = { version = "1", default-features = false, features = ["std"] }\n'}`,
 );
 // The versions the workspace is tested with, where it has the same crates.
 if (tokio || sqlx === "0.9") writeFileSync(path.join(app, "Cargo.lock"), readFileSync(path.join(root, "Cargo.lock")));
@@ -201,6 +228,7 @@ for (const [k, c] of Object.entries(cases)) {
     ? `match [${c.shown.map(literal).join(", ")}][id as usize - 1] { shown if shown == v.to_string() => Ok(()), shown => Err(format!("wrong: {shown} was read as {v}")) }`
     : "written.iter().find(|(_, result)| result.is_ok()).unwrap_or(&written[0]).1.clone()";
   reads.push(`match ${one(source, "id")} { Ok(row) => { let v = row.unwrap().v; let written: Vec<(&str, Result<(), String>)> = vec![${writes.map(([place, write]) => `(${literal(place)}, { let v = v.clone(); ${write} })`).join(", ")}]; say(${literal(source)}, ${read}); for (place, result) in written { say(place, result); } } ${errors(source, writes.map(([place]) => place))} }`);
+  if (shownAs.has(k)) reads.push(`match ${one(source, "id")} { Ok(row) => { let (v, shown) = (row.unwrap().v, [${shownAs.get(k)!.map(literal).join(", ")}][id as usize - 1]); say("text", if v == shown { Ok(()) } else { Err(format!("wrong: {shown} was read as {v}")) }); } ${errors("text")} }`);
   // A row read through a filter is the row, and a value a filter takes is the one a statement does.
   if (has("list")) {
     // The filter's own enum takes one of another statement's as it is, and a SET's list of them.
