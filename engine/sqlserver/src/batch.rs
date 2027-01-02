@@ -208,6 +208,7 @@ pub fn parse(sql: &str) -> Option<Vec<Statement>> {
     hex_literals(&mut tokens);
     end_bare_statements(&mut tokens);
     compound_assignments(&mut tokens);
+    plain_writes(&mut tokens);
     // Each try that stops for a `;` adds one, before a token that had none, so the tries are bounded.
     for _ in 0..=tokens.len() {
         let mut options = ParserOptions::new();
@@ -372,6 +373,105 @@ fn compound_assignments(tokens: &mut Vec<TokenWithSpan>) {
         let added = value.clone().count();
         tokens.splice(i + 1..i + 2, value);
         i += added + 1;
+    }
+}
+
+/// Whether a token is one of these words, bare.
+fn is_word(t: &TokenWithSpan, of: &[Keyword]) -> bool {
+    matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && of.contains(&w.keyword))
+}
+
+/// The first token from `i` that isn't whitespace or a comment.
+fn significant(tokens: &[TokenWithSpan], i: usize) -> usize {
+    (i..tokens.len()).find(|&k| !matches!(tokens[k].token, Token::Whitespace(_))).unwrap_or(tokens.len())
+}
+
+/// The token after the parenthesis that closes the one at `open`.
+fn closed(tokens: &[TokenWithSpan], open: usize) -> usize {
+    let mut depth = 0;
+    for (k, t) in tokens.iter().enumerate().skip(open) {
+        match t.token {
+            Token::LParen => depth += 1,
+            Token::RParen if depth == 1 => return k + 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+    }
+    tokens.len()
+}
+
+/// Each write as sqlparser reads one. T-SQL's may have a hint on the table it writes (`merge t with (holdlock)
+/// as x`), and an UPDATE or a DELETE a TOP, which only leaves rows out: neither says anything of the rows a
+/// rule reads, so both go. An INSERT's and a MERGE's TOP stays, since without one they write rows for sure. A
+/// DELETE may leave FROM out, name its table before a FROM of its own, and have its OUTPUT between the two
+/// (`delete x output deleted.id from t x where …`), which sqlparser reads after both.
+fn plain_writes(tokens: &mut Vec<TokenWithSpan>) {
+    use Keyword::{DELETE, DENY, FOR, FROM, GRANT, INSERT, INTO, MERGE, ON, OUTPUT, PERCENT, REVOKE, THEN, TOP, UPDATE, WHERE, WITH};
+    let mut previous: Option<TokenWithSpan> = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let here = i;
+        i += 1;
+        let word = tokens[here].clone();
+        if matches!(word.token, Token::Whitespace(_)) {
+            continue;
+        }
+        // No statement starts in a MERGE's clause, a key's action, a trigger's events or a permission's list.
+        let inside = previous.replace(word.clone()).is_some_and(|t| t.token == Token::Comma || is_word(&t, &[THEN, ON, FOR, GRANT, DENY, REVOKE]));
+        let mut at = significant(tokens, here + 1);
+        if inside || !is_word(&word, &[DELETE, INSERT, MERGE, UPDATE]) || at == tokens.len() {
+            continue;
+        }
+        let open = |tokens: &[TokenWithSpan], k: usize| tokens.get(k).is_some_and(|t| t.token == Token::LParen);
+        if is_word(&word, &[DELETE, UPDATE]) && is_word(&tokens[at], &[TOP]) && open(tokens, significant(tokens, at + 1)) {
+            let mut end = closed(tokens, significant(tokens, at + 1));
+            let percent = significant(tokens, end);
+            if tokens.get(percent).is_some_and(|t| is_word(t, &[PERCENT])) {
+                end = percent + 1;
+            }
+            tokens.drain(at..end);
+            at = significant(tokens, at);
+        }
+        let first = tokens.get(at).is_some_and(|t| is_word(t, &[FROM, INTO])).then_some(at);
+        let name = first.map_or(at, |k| significant(tokens, k + 1));
+        let mut end = name + tokens[name.min(tokens.len())..].iter().take_while(|t| matches!(t.token, Token::Word(_) | Token::Period)).count();
+        if end == name {
+            continue;
+        }
+        let hint = significant(tokens, end);
+        if tokens.get(hint).is_some_and(|t| is_word(t, &[WITH])) && open(tokens, significant(tokens, hint + 1)) {
+            let close = closed(tokens, significant(tokens, hint + 1));
+            tokens.drain(hint..close);
+        }
+        if !is_word(&word, &[DELETE]) {
+            continue;
+        }
+        // Where a clause ends: at one of these words outside parentheses, or at the next statement.
+        let clause = |tokens: &[TokenWithSpan], from: usize, words: &[Keyword]| {
+            let mut k = from;
+            while let Some(t) = tokens.get(k) {
+                let next = tokens.get(significant(tokens, k + 1));
+                let starts = is_word(t, STATEMENT_WORDS) && !(is_word(t, &[WITH]) && next.is_some_and(|t| t.token == Token::LParen));
+                if is_word(t, words) || starts || t.token == Token::SemiColon {
+                    break;
+                }
+                k = if t.token == Token::LParen { closed(tokens, k) } else { k + 1 };
+            }
+            k
+        };
+        let output = significant(tokens, end);
+        let sources = if tokens.get(output).is_some_and(|t| is_word(t, &[OUTPUT])) { clause(tokens, output, &[FROM, WHERE]) } else { output };
+        if tokens.get(sources).is_some_and(|t| is_word(t, &[FROM])) {
+            let condition = clause(tokens, sources + 1, &[WHERE]);
+            tokens[output..condition].rotate_left(sources - output);
+            if let Some(first) = first {
+                tokens.remove(first);
+            }
+        } else if first.is_none() {
+            tokens.splice(name..name, [TokenWithSpan::wrap(Token::make_keyword("FROM")), TokenWithSpan::wrap(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space))]);
+            end += 2;
+        }
+        i = end.min(tokens.len());
     }
 }
 
@@ -703,6 +803,27 @@ mod tests {
         assert_eq!(read("merge t using s on t.id = s.id when matched then update set a %= s.a, t.b ^= 1;"), "MERGE t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = a % (s.a), t.b = t.b ^ (1)");
         // A comparison and a string that look like one are as they were.
         assert_eq!(read("select a from t where a>=1 and b = '*='"), "SELECT a FROM t WHERE a >= 1 AND b = '*='");
+    }
+
+    #[test]
+    fn reads_every_form_of_a_write() {
+        let read = |sql: &str| parse(sql).unwrap_or_else(|| panic!("{sql} is not read")).iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+        for (sql, plain) in [
+            ("delete o where id = 1", "DELETE FROM o WHERE id = 1"),
+            ("delete top (1) from dbo.o output deleted.id where id > @p_1", "DELETE FROM dbo.o OUTPUT deleted.id WHERE id > @p_1"),
+            ("DELETE TOP (@p_1) PERCENT o", "DELETE FROM o"),
+            ("delete x from o x join c on c.id = x.id", "DELETE x FROM o x JOIN c ON c.id = x.id"),
+            ("delete x output deleted.id, c.n from o x inner join c with (nolock) on c.id = x.id where c.n = (select max(n) from c)", "DELETE x FROM o x INNER JOIN c WITH (nolock) ON c.id = x.id OUTPUT deleted.id, c.n WHERE c.n = (SELECT max(n) FROM c)"),
+            ("delete from o with (rowlock) output deleted.id into @gone (id) from o join c on c.id = o.id select id from @gone", "DELETE o FROM o JOIN c ON c.id = o.id OUTPUT deleted.id INTO @gone(id); SELECT id FROM @gone"),
+            ("with q as (select id from o) delete q where id = 1", "WITH q AS (SELECT id FROM o) DELETE FROM q WHERE id = 1"),
+            ("update top (5) o set a = 1 where a = 2", "UPDATE o SET a = 1 WHERE a = 2"),
+            ("insert into o with (tablockx) (a) values (1) delete o", "INSERT INTO o (a) VALUES (1); DELETE FROM o"),
+            ("merge into o with (holdlock, rowlock) as t using c on t.id = c.id when matched then delete when not matched then insert (id) values (c.id);", "MERGE INTO o AS t USING c ON t.id = c.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (id) VALUES (c.id)"),
+        ] {
+            assert_eq!(read(sql), plain, "{sql}");
+        }
+        // With its TOP, an INSERT may write no row.
+        assert!(parse("insert top (@p_1) into o (a) select a from c").is_none());
     }
 
     #[test]

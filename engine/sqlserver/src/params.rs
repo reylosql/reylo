@@ -8,7 +8,7 @@ use crate::api::Scope;
 use crate::host::{as_str, Host, Lazy};
 use reylo_engine_core::host::as_bool;
 use serde_json::{json, Value};
-use sqlparser::ast::{Assignment, AssignmentTarget, DataType, DeclareAssignment, Expr, MergeAction, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Query, Select, SelectItem, Set, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableObject, UpdateTableFromKind, Visit, Visitor};
+use sqlparser::ast::{Assignment, AssignmentTarget, DataType, DeclareAssignment, Expr, MergeAction, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Query, Select, SelectItem, Set, SetExpr, SetOperator, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableObject, UpdateTableFromKind, Visit, Visitor};
 use sqlparser::tokenizer::Location;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -520,6 +520,9 @@ struct Flow {
     written: HashSet<Name>,
     /// Those in a value that shares its type with one computed from more than parameters and constants.
     shared: HashSet<Name>,
+    /// Each EXISTS over an INTERSECT or an EXCEPT, which compares the two values, as `=` does, and gives
+    /// neither to anything.
+    compared: HashSet<*const Query>,
     /// Each column of a WITH, a derived table or a SELECT … INTO by its name, with its table and a name in
     /// it, and those with no name here.
     columns: HashMap<String, Vec<(Option<String>, Part)>>,
@@ -674,7 +677,7 @@ impl Visitor for Flow {
         }
         let mut rows = Vec::new();
         values_of(&q.body, &mut rows);
-        if rows.len() > 1 {
+        if rows.len() > 1 && !self.compared.contains(&std::ptr::from_ref(q)) {
             for at in 0..rows.iter().flatten().map(Vec::len).max().unwrap_or(0) {
                 self.share(&rows.iter().map(|row| row.as_ref()?.get(at).copied()).collect::<Vec<_>>());
             }
@@ -712,6 +715,16 @@ impl Visitor for Flow {
         }
         self.arithmetic += usize::from(matches!(e, Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, .. }));
         self.share(&one_type(e));
+        if let Expr::Exists { subquery, .. } = e {
+            if matches!(unwrapped(&subquery.body), SetExpr::SetOperation { op: SetOperator::Intersect | SetOperator::Except, .. }) {
+                let mut query = subquery;
+                self.compared.insert(std::ptr::from_ref(query));
+                while let SetExpr::Query(inner) = query.body.as_ref() {
+                    query = inner;
+                    self.compared.insert(std::ptr::from_ref(query));
+                }
+            }
+        }
         match e {
             Expr::BinaryOp { op: Multiply, .. } => self.products += 1,
             Expr::BinaryOp { op: Divide, right, .. } => self.multiplied.extend(self.names(right)),
@@ -1018,6 +1031,8 @@ mod tests {
         assert_eq!(shared("select id from (select id, at from t union all select :a, (:b)) q(id, at) where at = :c"), "a b");
         assert_eq!(shared("select t.id from t join (values (1, :a, at), (:b, :c, :d)) q(id, x, y) on t.at = q.x"), "d");
         assert_eq!(shared("select t.id from t join (select * from u union all select 1, :a) q on t.at = q.at"), "a");
+        // An EXISTS over an INTERSECT compares the two alone.
+        assert_eq!(shared("select id from t where exists (select at intersect select :a) and not exists ((select at except select :b)) and at in (select at from u intersect select :c)"), "c");
         // However far in, and through a column.
         assert_eq!(shared("select id from t where at = case when id = 0 then dateadd(day, 1, :a) else at end and at = isnull((select :b), at)"), "a b");
         assert_eq!(shared("with q as (select :a as x) select t.id from t join q on t.at = case when t.id = 0 then q.x else t.at end"), "a");
