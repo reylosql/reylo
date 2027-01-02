@@ -131,7 +131,7 @@ pub(super) struct Servers {
     url: Option<String>,
     mysql_url: Option<String>,
     clickhouse_url: Option<String>,
-    postgres: Option<(tokio_postgres::Client, tokio_postgres::Config, i32)>,
+    postgres: Option<(tokio_postgres::Client, String, i32)>,
     mysql: Option<crate::mysql::Server>,
     clickhouse: Option<crate::clickhouse::Server>,
 }
@@ -540,6 +540,7 @@ async fn generate(servers: &mut Servers, o: &Options) -> ExitCode {
             println!("  {n} × {}", e.replace('\n', " "));
         }
     }
+    println!("{} run(s) made again without the rows their reads leave out", crate::reads::compared());
     println!("{} failure(s), seed {}", tally.failures, o.seed);
     if tally.failures > 0 {
         ExitCode::FAILURE

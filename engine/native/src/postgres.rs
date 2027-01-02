@@ -617,7 +617,7 @@ impl Connection {
                 Ok(Plan::Read(plan)) => match &mut catalog {
                     Ok(Ok(catalog)) => {
                         let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
-                        let reads = reads.then(|| crate::reads::postgres(&plan, &placeholders, &catalog.plan)).flatten();
+                        let reads = reads.then(|| crate::reads::postgres(&plan, analysis, &placeholders, &catalog.plan)).flatten();
                         let mut report = Report::from(Planned { scans: crate::scans::postgres(&plan, &placeholders, &catalog.plan), unchecked: None, reads });
                         match scope {
                             Scope::Statement => Ok(report),
@@ -660,7 +660,7 @@ impl Connection {
         let reads = plans
             .iter()
             .zip(statements)
-            .map(|(plan, (sql, analysis))| crate::reads::postgres(plan.as_ref()?, &crate::scans::placeholders(sql, &analysis.rewritten), &catalog.plan))
+            .map(|(plan, (sql, analysis))| crate::reads::postgres(plan.as_ref()?, analysis, &crate::scans::placeholders(sql, &analysis.rewritten), &catalog.plan))
             .collect();
         Ok((reads, locked))
     }
@@ -783,7 +783,7 @@ impl Connection {
         }
         let placeholders = crate::scans::placeholders(sql, &analysis.rewritten);
         let catalog = &known.catalog.plan;
-        let mut planned = Report::from(Planned { scans: crate::scans::postgres(&plan, &placeholders, catalog), unchecked: None, reads: crate::reads::postgres(&plan, &placeholders, catalog) });
+        let mut planned = Report::from(Planned { scans: crate::scans::postgres(&plan, &placeholders, catalog), unchecked: None, reads: crate::reads::postgres(&plan, analysis, &placeholders, catalog) });
         if scope == Scope::WithKeys {
             self.key_checks(&mut planned, analysis, &plan, &mut known.catalog, &mut known.read).await?;
         }
