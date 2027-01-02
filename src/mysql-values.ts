@@ -4,8 +4,8 @@
 // digits, src/drivers-mysql.ts); a reader takes each driver's form of the value, and the raw one a
 // Standard Query's driver hands over.
 import type { Read, Write } from "./statement.ts";
-import { bigInteger, bitsInteger, bytesOf, DecodeError, float32s, truth, vectorText, writeJson } from "./values.ts";
-import { refuse, writeBytes } from "./writers.ts";
+import { bigInteger, bitsInteger, bytesOf, DecodeError, describe, float32s, truth, vectorText, writeJson } from "./values.ts";
+import { refuse, writeBytes, writeWallClock } from "./writers.ts";
 
 /** A BIGINT as a BigInt, from its digits or the driver's own. */
 export const readBigInteger: Read = bigInteger;
@@ -60,7 +60,58 @@ export const writeValue: Write = (v, name) => (typeof v === "number" && !Number.
 
 /** A DECIMAL's text and a TIME's, each at a place a driver that writes values into the statement asks for, since MySQL reads neither in quotes as its type. */
 export const writeDecimal: Write = (v, name, bound) => ((bound.decimals ??= []).push(bound.values.length), writeValue(v, name, bound));
-export const writeTime: Write = (v, name, bound) => ((bound.times ??= []).push(bound.values.length), writeValue(v, name, bound));
+export const writeTime: Write = (v, name, bound) => {
+  (bound.times ??= []).push(bound.values.length);
+  return writeValue(held(v, name, "a TIME", isTime), name, bound);
+};
+
+/** Whether text is a date, with a time or none, that MySQL has: its zero dates have a month or a day of 0, and it has no 0000-02-29. */
+export const isDate = (s: string): boolean => {
+  const m = /^\s*(\d{4,})([-/.])(\d\d?)\2(\d\d?)(?:(?:T|\s+)(\d\d?):(\d\d?)(?::(\d\d?)(?:\.\d*)?(?:Z|(?!-00:00)[-+](?:0\d|1[0-3]):[0-5]\d|\+14:00)?)?|\s*)$/.exec(s) ?? /^\s*(\d{4})()(\d\d)(\d\d)(?:(\d\d)(\d\d)(\d\d)(?:\.\d*)?)?$/.exec(s);
+  if (!m) return false;
+  const [year, , month, day, ...clock] = m.slice(1).map((part) => Number(part ?? 0)) as [number, number, number, number, ...number[]];
+  const leap = year % 4 === 0 && (year % 100 !== 0 || (year % 400 === 0 && year !== 0));
+  return year <= 9999 && month <= 12 && day <= (month === 2 ? (leap ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31) && clock[0]! < 24 && clock[1]! < 60 && clock[2]! < 60;
+};
+
+/**
+ * Whether text is a TIME, from -838:59:59 to 838:59:59, of days or none: `-12:30:00`, `1 10:05`, `100520`. A date
+ * with its time has one too, but MySQL reads `2026-01-05`, or one that names a zone, as 00:20:26.
+ */
+export const isTime = (s: string): boolean => {
+  const m = /^\s*-?(?:(\d\d?)\s+)?(\d{1,3}):(\d\d?)(?::(\d\d?(?:\.\d*)?))?\s*$/.exec(s) ?? /^\s*-?()(\d{0,3}?)(\d{0,2}?)(\d\d?(?:\.\d*)?)\s*$/.exec(s);
+  if (!m) return /^\s*(?:\d{14}|\S+(?:T|\s+)[\d:]+)(?:\.\d*)?$/.test(s) && isDate(s);
+  const [days, hours, minutes, seconds] = m.slice(1).map((part) => Number(part ?? 0)) as [number, number, number, number];
+  return minutes < 60 && seconds < 60 && ((days * 24 + hours) * 60 + minutes) * 60 + seconds <= 3020399;
+};
+
+/**
+ * A date's or a time's text, refused where it is no value `is` tells: MySQL reads it as NULL or as another in a cast
+ * or a function, and as text in a comparison, with no error, so that `cast(:until as date) is null` turns a filter
+ * off. Its `T` becomes a space, since MySQL ends a TIME at a `T` a driver writes into the statement.
+ */
+const held = (v: unknown, name: string, what: string, is: (s: string) => boolean): unknown =>
+  typeof v !== "string" ? v : is(v) ? v.replace("T", " ") : refuse(name, `is ${what}, and MySQL has none that is ${describe(v)}, which it can read as NULL or as another.`);
+
+/** A DATE. */
+export const writeDate: Write = (v, name, bound) => writeWallClock(held(v, name, "a date", isDate), name, bound);
+
+/** A DATETIME, which is also what MySQL calls the value of `cast(:v as time)` and `hour(:v)`, so that it reads the time 10:05:20 bound there as the date 2010-05-20, whose time is 00:00:00. */
+export const writeDateTime: Write = (v, name, bound) => {
+  if (typeof v === "string" && isTime(v) && !isDate(v)) refuse(name, `is a DATETIME, and MySQL can read the time ${describe(v)} as a date: write \`:${name}::time\` for a time.`);
+  return writeWallClock(held(v, name, "a date", isDate), name, bound);
+};
+
+/** A TIMESTAMP's text, an instant: MySQL drops a `Z` and reads the rest in the session's time zone, where it takes `+00:00` at its word. */
+export const instantText = (v: unknown): unknown => (typeof v === "string" ? v.replace("Z", "+00:00") : v);
+export const writeInstant: Write = (v, name, bound) => instantText(writeDateTime(v, name, bound));
+
+/** A value stored in a YEAR, which holds 0 and 1901 to 2155, as its number: MySQL stores 26 as 2026, and the text 0 as 2000. */
+export const writeYear: Write = (v, name) => {
+  if (v === null) return v;
+  const year = /^\d+$/.test(String(v)) ? Number(v) : NaN;
+  return year === 0 || (year >= 1901 && year <= 2155) ? year : refuse(name, `is a YEAR, 0 or 1901 to 2155; got ${describe(v)}.`);
+};
 
 /**
  * A whole number of an integer parameter, as a BigInt: mysql2 binds a number as a DOUBLE, which
