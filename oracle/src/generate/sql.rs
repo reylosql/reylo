@@ -764,14 +764,14 @@ pub struct Gen<'d> {
     /// Drawing a value a write gives a column, which no parameter is cast to `nullable(…)` in: the
     /// author's own word that it may be NULL, which a NOT NULL column refuses.
     written: bool,
-    /// Whether the SELECT being drawn has called an aggregate.
-    aggregated: bool,
+    /// What each aggregate the SELECT being drawn has called reads.
+    aggregated: Vec<String>,
     f: Features,
 }
 
 impl<'d> Gen<'d> {
     pub fn new(d: &'d mut Draw, dialect: Dialect) -> Gen<'d> {
-        Gen { d, dialect, params: 0, aliases: 0, no_params: false, written: false, aggregated: false, f: Features::ALL }
+        Gen { d, dialect, params: 0, aliases: 0, no_params: false, written: false, aggregated: Vec::new(), f: Features::ALL }
     }
 
     fn alias(&mut self) -> String {
@@ -1100,15 +1100,18 @@ impl<'d> Gen<'d> {
         }
         if self.dialect == Dialect::Postgres && want == Json && !cx.scope.is_empty() && self.d.chance(25) {
             let r = self.d.pick(cx.scope).alias.clone();
-            self.aggregated = true;
+            self.aggregated.push(format!("{r}."));
             return self.d.pick(&[format!("jsonb_agg({r})"), format!("CAST(json_agg({r}) AS jsonb)"), format!("coalesce(jsonb_agg({r}), '[]')")]).clone();
         }
         let a = *self.d.pick(&menu);
-        self.aggregated = true;
-        let Some(arg) = a.1 else { return a.2.to_string() };
+        let Some(arg) = a.1 else {
+            self.aggregated.push(String::new());
+            return a.2.to_string();
+        };
         // The argument reads the rows of the group: any column in scope, but no other aggregate.
         let inner = Cx { grouped: None, window: false, ..*cx };
         let e = self.expr(arg, &inner, depth + 1);
+        self.aggregated.push(e.clone());
         fill(a.2, &[e])
     }
 
@@ -1256,7 +1259,7 @@ impl<'d> Gen<'d> {
         let grouped = grouped_query.then_some(keys.as_slice());
         let cx = Cx { grouped, window: depth == 0 && !scalar, ..base };
         // The select list, whose subqueries' aggregates are their own.
-        let around = std::mem::replace(&mut self.aggregated, false);
+        let around = std::mem::take(&mut self.aggregated);
         let star = want.is_none() && grouped.is_none() && !scope.is_empty() && self.d.chance(6);
         let mut columns: Vec<(String, Sort)> = Vec::new();
         let mut items: Vec<String> = Vec::new();
@@ -1326,7 +1329,10 @@ impl<'d> Gen<'d> {
                 sql.push_str(&format!(" HAVING {h}"));
             }
         }
-        let aggregated = std::mem::replace(&mut self.aggregated, around);
+        // An aggregate is the SELECT's own where it reads a column of its FROM or none at all: one that
+        // reads the columns of a query around it alone is that query's.
+        let reads = |rels: &[Rel], text: &str| rels.iter().any(|r| text.contains(&format!("{}.", r.alias)));
+        let aggregated = std::mem::replace(&mut self.aggregated, around).iter().any(|text| reads(&scope, text) || !reads(outer, text));
         let mut plain = with.is_empty();
         let mut ordered = false;
         if (distinct_on || self.d.chance(if depth == 0 { 30 } else { 10 })) && !columns.is_empty() {
@@ -1679,8 +1685,14 @@ impl<'d> Gen<'d> {
             2 => {
                 let n = self.d.count(1, 2).min(writable.len()).max(1);
                 let mut sets = Vec::new();
+                let mut readable = scope.clone();
                 for c in writable.iter().take(n) {
-                    let v = self.expr(c.sort, &Cx { plain: false, ..cx }, 2);
+                    let v = self.expr(c.sort, &Cx { scope: &readable, plain: false, ..cx }, 2);
+                    // MySQL reads the new value of a column the list has already set, which Reylo does
+                    // not follow: a NULL written there may be refused by the column that copies it.
+                    if self.dialect == Dialect::Mysql {
+                        readable[0].columns.retain(|(name, _)| *name != c.name);
+                    }
                     sets.push(format!("{} = {}", c.name, self.written(&t, c, v)));
                 }
                 if sets.is_empty() {

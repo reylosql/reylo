@@ -668,7 +668,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let by_null = typed_by_null(&rewritten.sql, &raw, &dialect, host);
     let written = written_types(&typed, host)?;
     let by_null = by_null?;
-    // Nothing types one that is all a MIN or a MAX has for its value either.
+    // Nothing types one that is all a MIN or a MAX has to take its type from either.
     let extremes = parsed.as_ref().map(|statement| crate::mysql_params::untyped_extremes(statement, &names)).unwrap_or_default();
     for name in &lexed.params {
         let Some(&i) = places.get(name.as_str()) else { continue };
@@ -678,7 +678,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         let message = if by_null.contains(&i) {
             format!("MySQL types {written} from the NULL beside it, or the one a CASE with no ELSE gives, as a binary string, so whether what it reaches comes back as text or as bytes depends on how the driver sends the value: cast it, as in CAST({written} AS CHAR) or CAST({written} AS BINARY).")
         } else if extremes.contains(name) {
-            format!("Only parameters give the MIN or MAX around {written} its value, so MySQL has no type for it and may return 0 in place of text: cast it, as in CAST({written} AS CHAR) or CAST({written} AS SIGNED).")
+            format!("MySQL takes the type of the MIN or MAX around {written} from parameters alone, so it has none, and text may come back as 0: cast it, as in CAST({written} AS CHAR) or CAST({written} AS SIGNED).")
         } else {
             continue;
         };

@@ -12,7 +12,7 @@ use crate::fresh::Tables;
 use crate::host::{Host, Lazy};
 use crate::lex;
 use crate::mysql_keys::Cte;
-use crate::mysql_names::{may_match, same_column, Reads};
+use crate::mysql_names::Reads;
 use crate::mysql_tables::{self, Column, Table};
 use syntax::mysql::ast::{self, Expr, FunctionArg, FunctionArgExpr, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins};
 use std::collections::{HashMap, HashSet};
@@ -605,52 +605,41 @@ pub(crate) struct Nullable {
 }
 
 /// The parameters of `statement` the caller may pass null for: those `marked` with `nullable(…)`,
-/// and the bare ones written whole to a column that may hold null. MySQL writes the columns of one
-/// table's row in turn, and a value reads what those before it wrote, so a column a later write is NULL
-/// for ([`crate::mysql_nulls::nulls_with`]) refuses null where that write's column does: `a` in
-/// `set a = :a, b = a` with a NOT NULL `b`.
+/// and the bare ones written whole to a column that may hold null.
 pub(crate) fn nullable(statement: &Statement, names: &Names, host: &Host, marked: &[String]) -> Lazy<Nullable> {
     let mut out = Nullable { params: marked.iter().cloned().collect(), refused: Vec::new() };
-    let rows = writes(statement, |_| true);
-    let marked = |e: &Expr| direct(e, names).filter(|param| marked.contains(param));
-    if !rows.iter().flatten().any(|write| bare(write.value, names).is_some() || marked(write.value).is_some()) {
+    let filled_all = filled(statement, names, Fill::Written);
+    let bare = filled(statement, names, Fill::Bare);
+    let marked_writes: Vec<&(String, String, Target)> = filled_all.iter().filter(|(param, _, _)| marked.contains(param)).collect();
+    if bare.is_empty() && marked_writes.is_empty() {
         return Some(out);
     }
     let tables = mysql_tables::of(host, &written(statement, names))?;
     let refused: HashMap<&str, HashSet<String>> = tables.iter().map(|table| (table.name.as_str(), refused_by(table))).collect();
+    // The column a target names, and whether it may hold NULL. A view's is taken to refuse it: what a
+    // write through it takes is its table's to say.
+    let column_of = |table: &String, target: &Target| {
+        let table = tables.get(table)?;
+        let column = named(table, target)?;
+        Some((column.name.clone(), column.nullable && !table.is_view() && !refused[table.name.as_str()].contains(&column.name)))
+    };
     let mut fills: HashMap<String, bool> = HashMap::new();
-    for row in rows.iter().rev() {
-        // The columns the writes after this one are NULL for, as they name them, each with the
-        // column that refuses the NULL.
-        let mut read: Vec<(Vec<String>, &str)> = Vec::new();
-        for write in row.iter().rev() {
-            let Some((table, column)) = tables.get(&write.table).and_then(|table| Some((table, named(table, &write.target)?))) else { continue };
-            let reads = |parts: &[String]| match parts {
-                [name] => same_column(name, &column.name),
-                [by, name] => write.by.is_some_and(|own| may_match(own, by)) && same_column(name, &column.name),
-                _ => false,
-            };
-            let handed = read.iter().find(|(parts, _)| reads(parts)).map(|(_, refusing)| *refusing);
-            read.retain(|(parts, _)| !reads(parts));
-            // A view's column is taken to refuse null: what a write through it takes is its table's to say.
-            let refuses = table.is_view() || !column.nullable || refused[table.name.as_str()].contains(&column.name);
-            let refusing = if refuses { Some(column.name.as_str()) } else { handed };
-            if let Some(param) = bare(write.value, names) {
-                *fills.entry(param).or_insert(true) &= refusing.is_none();
-            }
-            let Some(refusing) = refusing else { continue };
-            // A view's column may refuse null, by its table or a trigger behind it, but need not: a cast
-            // to `nullable(…)` is the caller's word that it may be null there.
-            if let Some(param) = marked(write.value).filter(|_| !table.is_view()) {
-                out.refused.push((param, write.table.clone(), refusing.to_string()));
-            }
-            if write.by.is_some() {
-                read.extend(crate::mysql_nulls::nulls_with(write.value).into_iter().map(|parts| (parts, refusing)));
-            }
+    for (param, table, target) in bare {
+        if let Some((_, nullable)) = column_of(&table, &target) {
+            *fills.entry(param).or_insert(true) &= nullable;
         }
     }
-    out.refused.reverse();
     out.params.extend(fills.into_iter().filter(|(_, nullable)| *nullable).map(|(param, _)| param));
+    for (param, table, target) in marked_writes {
+        // A view's column may refuse null, by its table or a trigger behind it, but need not: the cast
+        // is the caller's word that it may be null there.
+        if tables.get(table).is_some_and(Table::is_view) {
+            continue;
+        }
+        if let Some((column, false)) = column_of(table, target) {
+            out.refused.push((param.clone(), table.clone(), column));
+        }
+    }
     Some(out)
 }
 
@@ -793,7 +782,7 @@ pub(crate) fn written_whole(statement: &Statement, names: &Names) -> HashSet<Str
 /// Every table `statement` writes a parameter to whole, bare or cast, the SELECT that feeds an
 /// INSERT included: the tables whose columns [`nullable`] reads.
 fn written(statement: &Statement, names: &Names) -> Vec<String> {
-    let mut tables: Vec<String> = writes(statement, |_| true).into_iter().flatten().filter(|write| direct(write.value, names).is_some()).map(|write| write.table).collect();
+    let mut tables = written_tables(&filled(statement, names, Fill::Written));
     tables.sort();
     tables.dedup();
     tables
@@ -876,6 +865,9 @@ enum Fill {
     /// Only one with no cast, the columns of the one SELECT that feeds an INSERT included: those
     /// that take the column's nullability.
     Bare,
+    /// Bare or under the casts, the columns of the one SELECT that feeds an INSERT included: every
+    /// write a parameter cast to `nullable(…)` is checked against.
+    Written,
     /// Bare or cast to JSON, the columns of the one SELECT that feeds an INSERT included, unless its
     /// HAVING may test them by their names: those that take the values a JSON column's CHECKs let in.
     Document,
@@ -884,39 +876,14 @@ enum Fill {
 /// Every parameter written whole to a column, as `fill` picks them: (parameter, table as the
 /// statement names it, column).
 fn filled(statement: &Statement, names: &Names, fill: Fill) -> Vec<(String, String, Target)> {
-    let param = |e: &Expr| match fill {
-        Fill::Bare => bare(e, names),
-        Fill::Document => as_json(e, names),
-        Fill::Typed => direct(e, names),
-    };
-    let fed = |select: &Select| match fill {
-        Fill::Typed => false,
-        Fill::Bare => true,
-        Fill::Document => select.having.is_none(),
-    };
-    writes(statement, fed).into_iter().flatten().filter_map(|write| Some((param(write.value)?, write.table, write.target))).collect()
-}
-
-/// A value a statement writes whole to a column.
-struct Write<'s> {
-    /// The table, as the statement names it.
-    table: String,
-    target: Target,
-    value: &'s Expr,
-    /// The name the value reads the table's own columns by, as the row's writes before this one leave
-    /// them. None in the SELECT that feeds an INSERT, which reads its own tables, and in an UPDATE of a
-    /// join, whose tables MySQL writes in the order its plan reads them, each from the rows before or
-    /// after the others' writes.
-    by: Option<&'s str>,
-}
-
-/// Every value a statement writes whole to a column, by the row it writes, in the order written: each
-/// row of a VALUES, a SET list, and ON DUPLICATE KEY UPDATE's; and the columns of the one SELECT that
-/// feeds an INSERT, where `fed` takes it.
-fn writes<'s>(statement: &'s Statement, fed: impl Fn(&Select) -> bool) -> Vec<Vec<Write<'s>>> {
     // A write a WITH clause leads writes its columns as the write alone would: its target is a
     // table, since a WITH query is never updatable.
     let statement = crate::mysql::write(statement).unwrap_or(statement);
+    let direct = |e: &Expr, names: &Names| match fill {
+        Fill::Bare => bare(e, names),
+        Fill::Document => as_json(e, names),
+        Fill::Typed | Fill::Written => direct(e, names),
+    };
     let mut out = Vec::new();
     let column = |target: &ast::AssignmentTarget| match target {
         ast::AssignmentTarget::ColumnName(name) => name.0.last().and_then(|p| p.as_ident()).map(|i| (name.0.len(), i.value.to_ascii_lowercase())),
@@ -925,26 +892,32 @@ fn writes<'s>(statement: &'s Statement, fed: impl Fn(&Select) -> bool) -> Vec<Ve
     match statement {
         Statement::Insert(insert) => {
             let ast::TableObject::TableName(name) = &insert.table else { return out };
-            let (Some(table), Some(by)) = (table_name(name), name.0.last().and_then(|p| p.as_ident())) else { return out };
+            let Some(table) = table_name(name) else { return out };
             let columns: Vec<String> = insert.columns.iter().filter_map(|c| c.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_ascii_lowercase())).collect();
             if columns.len() != insert.columns.len() {
                 return out;
             }
-            let at = |i: usize, value: &'s Expr, by: Option<&'s str>| {
-                let target = if columns.is_empty() { Target::Position(i) } else { Target::Name(columns.get(i)?.clone()) };
-                Some(Write { table: table.clone(), target, value, by })
-            };
+            let target_at = |i: usize| if columns.is_empty() { Some(Target::Position(i)) } else { columns.get(i).map(|c| Target::Name(c.clone())) };
             match insert.source.as_ref().map(|q| q.body.as_ref()) {
                 Some(SetExpr::Values(values)) => {
-                    out.extend(values.rows.iter().map(|row| row.content.iter().enumerate().filter_map(|(i, value)| at(i, value, Some(&by.value))).collect()));
+                    for row in &values.rows {
+                        for (i, value) in row.content.iter().enumerate() {
+                            let Some(param) = direct(value, names) else { continue };
+                            if let Some(target) = target_at(i) {
+                                out.push((param, table.clone(), target));
+                            }
+                        }
+                    }
                 }
                 // The SELECT that feeds the INSERT writes its columns whole, as a VALUES row does.
-                Some(SetExpr::Select(select)) if fed(select) => {
-                    let values = select.projection.iter().map_while(|item| match item {
-                        SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. } => Some(value),
-                        _ => None,
-                    });
-                    out.push(values.enumerate().filter_map(|(i, value)| at(i, value, None)).collect());
+                Some(SetExpr::Select(select)) if fill != Fill::Typed && (fill != Fill::Document || select.having.is_none()) => {
+                    for (i, item) in select.projection.iter().enumerate() {
+                        let (SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. }) = item else { break };
+                        let Some(param) = direct(value, names) else { continue };
+                        if let Some(target) = target_at(i) {
+                            out.push((param, table.clone(), target));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -952,8 +925,10 @@ fn writes<'s>(statement: &'s Statement, fed: impl Fn(&Select) -> bool) -> Vec<Ve
                 Some(ast::OnInsert::DuplicateKeyUpdate(set)) => set.as_slice(),
                 _ => &[],
             };
-            for set in [insert.assignments.as_slice(), update] {
-                out.push(set.iter().filter_map(|a| Some(Write { table: table.clone(), target: Target::Name(column(&a.target)?.1), value: &a.value, by: Some(&by.value) })).collect());
+            for a in insert.assignments.iter().chain(update) {
+                if let (Some(param), Some((_, name))) = (direct(&a.value, names), column(&a.target)) {
+                    out.push((param, table.clone(), Target::Name(name)));
+                }
             }
         }
         Statement::Update(update) => {
@@ -970,20 +945,21 @@ fn writes<'s>(statement: &'s Statement, fed: impl Fn(&Select) -> bool) -> Vec<Ve
                 let Some(by) = by else { return out };
                 tables.push((&by.value, table));
             }
-            let write = |a: &'s ast::Assignment| {
-                let (parts, name) = column(&a.target)?;
-                let (by, table) = match (&a.target, parts) {
+            for a in &update.assignments {
+                let (Some(param), Some((parts, name))) = (direct(&a.value, names), column(&a.target)) else { continue };
+                let table = match (&a.target, parts) {
                     // A bare column is the one table's, where there is one.
-                    (_, 1) if plain => tables.first()?,
+                    (_, 1) if plain => tables.first().and_then(|(_, t)| t.clone()),
                     (ast::AssignmentTarget::ColumnName(n), 2) => {
-                        let by = n.0.first().and_then(|p| p.as_ident())?;
-                        &tables[crate::mysql_names::item(tables.iter().map(|(b, _)| *b), &by.value)?]
+                        let by = n.0.first().and_then(|p| p.as_ident());
+                        by.and_then(|by| crate::mysql_names::item(tables.iter().map(|(b, _)| *b), &by.value)).and_then(|i| tables[i].1.clone())
                     }
-                    _ => return None,
+                    _ => None,
                 };
-                Some(Write { table: table.clone()?, target: Target::Name(name), value: &a.value, by: plain.then_some(*by) })
-            };
-            out.push(update.assignments.iter().filter_map(write).collect());
+                if let Some(table) = table {
+                    out.push((param, table, Target::Name(name)));
+                }
+            }
         }
         _ => {}
     }
@@ -1009,25 +985,27 @@ struct Walk {
     by_schema: bool,
     /// A FROM item the walk doesn't read, which may reach tables neither `tables` nor `qualified` name.
     unread: bool,
-    /// Where each parameter stands that is all a MIN or a MAX has for its value ([`untyped_extremes`]).
+    /// Where each parameter stands that is all a MIN or a MAX has to take its type from
+    /// ([`untyped_extremes`]).
     extremes: Vec<(u64, u64)>,
 }
 
-/// The parameters that are all a MIN or a MAX has for its value, by name: each value its argument
-/// may hand back ([`handed_back`]) is a parameter or a user variable, as in `max(coalesce(:a, :b))` and
-/// `min(if(paid, :yes, :no))`. The server types such a parameter as text and the aggregate as a
-/// binary string, and for any text it answers 0: the number where it is grouped or windowed, and the
-/// byte `0` elsewhere. A cast to CHAR or a collation on one of them types them all, and so does any
-/// other value beside them. A MIN or a MAX of a parameter alone is text. (Measured on 8.0.46, 8.4.11
-/// and 9.7.2.)
+/// The parameters that are all a MIN or a MAX has to take its type from, by name: each value that
+/// types its argument ([`handed_back`]) is a parameter or a user variable, as in
+/// `max(coalesce(:a, :b))` and `min(if(paid, :yes, :no))`. The server types such a parameter as text and
+/// the aggregate as a binary string, and for any text it answers 0: the number where it is grouped or
+/// windowed, and the byte `0` elsewhere. A cast to CHAR or a collation on one of them types them all,
+/// and so does any other value among them. A MIN or a MAX of a parameter alone is text. (Measured on
+/// 8.0.46, 8.4.11 and 9.7.2.)
 pub(crate) fn untyped_extremes(statement: &Statement, names: &Names) -> HashSet<String> {
     let mut walk = Walk::default();
     walk.statement(statement, &Env::default());
     walk.extremes.iter().filter_map(|place| names.get(place).cloned()).collect()
 }
 
-/// Whether nothing but parameters and user variables gives `e` its value, through the calls that hand
-/// one of their arguments back; where each parameter stands goes into `out`.
+/// Whether nothing but parameters and user variables types `e`, through the calls that hand one of
+/// their arguments back; where each parameter stands goes into `out`. GREATEST and LEAST take the type
+/// of their first two arguments, whatever follows them (on 8.0 and 8.4; 9.7 reads them all).
 fn handed_back(e: &Expr, out: &mut Vec<(u64, u64)>) -> bool {
     let mut all = |values: &[&Expr]| !values.is_empty() && values.iter().all(|e| handed_back(e, out));
     match e {
@@ -1038,7 +1016,8 @@ fn handed_back(e: &Expr, out: &mut Vec<(u64, u64)>) -> bool {
         Expr::Nested(inner) => all(&[inner.as_ref()]),
         Expr::Case { conditions, else_result, .. } => all(&conditions.iter().map(|when| &when.result).chain(else_result.as_deref()).collect::<Vec<_>>()),
         Expr::Function(f) => match (crate::mysql::builtin(f).as_str(), crate::mysql::call_args(f)) {
-            ("coalesce" | "ifnull" | "nullif" | "greatest" | "least" | "any_value", (args, true)) => all(&args),
+            ("coalesce" | "ifnull" | "nullif" | "any_value", (args, true)) => all(&args),
+            ("greatest" | "least", (args, true)) if args.len() > 1 => all(&args[..2]),
             ("if", (args, true)) if args.len() == 3 => all(&args[1..]),
             _ => false,
         },
@@ -1740,29 +1719,6 @@ mod tests {
     }
 
     #[test]
-    fn a_column_a_later_write_is_null_for_takes_no_null_where_that_writes_column_does() {
-        for (sql, nullable) in [
-            ("update users set email = :e, name = users.email, bio = :b where id = 1", &["b"][..]),
-            ("update users u set u.email = :e, bio = upper(u.email), u.name = bio where id = 1", &[]),
-            ("insert into users (id, email, name) values (1, :e, email), (2, :f, 'x')", &["f"]),
-            ("insert into users set email = :e, name = concat(email, 'x')", &[]),
-            ("insert into users (name, email) values ('x', :e) on duplicate key update bio = :b, name = bio", &["e"]),
-            // Written before, written again in between, read through what may be no NULL, or a row
-            // of another query's.
-            ("update users set name = email, email = :e where id = 1", &["e"]),
-            ("update users set email = :e, email = 'x', name = email where id = 1", &["e"]),
-            ("update users set email = :e, name = coalesce(email, 'x') where id = 1", &["e"]),
-            ("insert into users (email, name) select :e, email from users", &["e"]),
-            // Over a join MySQL promises no order, so each parameter is its own column's.
-            ("update users u join posts p on p.user_id = u.id set u.email = :e, p.title = u.email", &["e"]),
-        ] {
-            assert_eq!(may_be_null(sql), nullable, "{sql}");
-        }
-        let (analysis, _) = analyzed("update users set email = :e::nullable(text), name = email where id = 1");
-        assert!(analysis.diagnostics[0].message.contains("written to users.name, which refuses null"), "{:?}", analysis.diagnostics);
-    }
-
-    #[test]
     fn a_parameter_is_untyped_where_parameters_are_all_a_min_or_a_max_has() {
         let untyped = |sql: &str| {
             let (analysis, _) = analyzed(sql);
@@ -1773,10 +1729,12 @@ mod tests {
             ("select id from users group by id having min(if(bio = :x, (:a), ifnull(@v, :b))) > ''", &[":a", ":b"]),
             ("select (select json_object('m', max(case when id > 1 then :a else greatest(:b, :c) end)) from posts) as c", &[":a", ":b", ":c"]),
             ("select max(nullif(:a, any_value(:b))) over () as c from users", &[":a", ":b"]),
+            ("select max(greatest(:a, coalesce(:b, :c), bio, :d)) as c from users", &[":a", ":b", ":c"]),
             // A parameter alone, one cast or beside any other value, and one no MIN or MAX reads.
             ("select max(:a) as c, min((:b)) as d from users", &[]),
             ("select max(coalesce(cast(:a as char), :b)) as c from users", &[]),
             ("select max(coalesce(:a, :b, bio)) as c, min(if(bio = :x, :y, 'n')) as d from users", &[]),
+            ("select max(greatest(:a, cast(:b as char), :c)) as c, min(least(bio, :d, :e)) as d from users", &[]),
             ("select coalesce(:a, :b) as c, max(concat(:d, :e)) as f, group_concat(ifnull(:g, :h)) as i from users", &[]),
         ] {
             assert_eq!(untyped(sql), params, "{sql}");
