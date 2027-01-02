@@ -13,7 +13,7 @@
 
 use crate::finite::Held;
 use crate::fit::{fit_json, Limit};
-use crate::json::entries;
+use crate::json::{entries, shallow};
 use crate::nested::even_json;
 #[cfg(feature = "_sqlx")]
 use crate::sqlx;
@@ -177,6 +177,35 @@ pub enum Rule {
     Digits { narrows: bool },
     /// The JSON Schema its column list writes.
     Schema(&'static crate::json_schema::JsonSchema),
+    /// A kind of value the project file asks for the text of: what its type holds, as [`Rule::Fits`], and the text its
+    /// database is sent for the one the row writes, within that, or why it is none of that kind.
+    Text { limit: Option<Limit>, write: WriteText },
+}
+
+type WriteText = fn(&str, Option<Limit>) -> Result<String, String>;
+
+/// `value`, the JSON of a text or a list of them, each as `write` gives it, or none where it is the same. A value that
+/// is no text, as a number, is held to `limit` alone.
+fn written_texts(value: &str, limit: Option<Limit>, write: WriteText) -> Result<Option<String>, String> {
+    let json = |e: serde_json::Error| e.to_string();
+    match value.as_bytes().first() {
+        Some(b'"') => {
+            let text: String = serde_json::from_str(value).map_err(json)?;
+            let written = write(&text, limit)?;
+            (written != text).then(|| serde_json::to_string(&written).map_err(json)).transpose()
+        }
+        Some(b'[') => {
+            let items: Vec<&RawValue> = serde_json::from_str(value).map_err(json)?;
+            let written = items.iter().map(|item| written_texts(item.get(), limit, write)).collect::<Result<Vec<_>, _>>()?;
+            let changed = written.iter().any(Option::is_some);
+            let items = items.iter().zip(written).map(|(item, written)| written.unwrap_or_else(|| item.get().to_owned())).collect::<Vec<_>>();
+            Ok(changed.then(|| format!("[{}]", items.join(","))))
+        }
+        _ => Ok(match limit.map(|limit| fit_json(value, limit)).transpose()? {
+            Some(Cow::Owned(value)) => Some(value),
+            _ => None,
+        }),
+    }
 }
 
 /// What a value a crate's own type writes may be, where the database would store another with no error.
@@ -230,7 +259,9 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, form: &Form, mem
                     let Some((_, form)) = fields.iter().find(|(member, _)| member == key) else {
                         return Err(format!("row {} has {key:?}, which the column list doesn't name", i + 1));
                     };
-                    form.hold(value).map_err(|why| format!("the member {key} {why}"))?;
+                    if !matches!(form, Form::Any) {
+                        shallow(value.get()).and_then(|_| form.hold(value)).map_err(|why| format!("the member {key} {why}"))?;
+                    }
                 }
             }
             for (member, rule) in members {
@@ -263,8 +294,13 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, form: &Form, mem
                             changed.push((i, member, value));
                         }
                     }
+                    Rule::Text { limit, write } => {
+                        if let Some(value) = shallow(value.unwrap_or("null")).and_then(|value| written_texts(value, *limit, *write)).map_err(|why| format!("the member {member} {why}"))? {
+                            changed.push((i, member, RawValue::from_string(value).map_err(json)?));
+                        }
+                    }
                     Rule::Fits(limit) => {
-                        if let Cow::Owned(value) = fit_json(value.unwrap_or("null"), *limit).map_err(|why| format!("the member {member} {why}"))? {
+                        if let Cow::Owned(value) = shallow(value.unwrap_or("null")).and_then(|value| fit_json(value, *limit)).map_err(|why| format!("the member {member} {why}"))? {
                             changed.push((i, member, RawValue::from_string(value).map_err(json)?));
                         }
                     }
@@ -959,6 +995,20 @@ mod pg_types {
         value.serialize_wire(serializer)
     }
 
+    /// An interval's months, days and microseconds as Postgres reads them in any session.
+    pub(crate) fn interval_text((months, days, microseconds): (i32, i32, i64)) -> String {
+        // What Postgres 17 and later hold `-infinity` as, whose parts it doesn't read back.
+        if (months, days, microseconds) == (i32::MIN, i32::MIN, i64::MIN) {
+            return "-infinity".into();
+        }
+        let abs = microseconds.unsigned_abs();
+        // Explicit signs on every component ensure Postgres parses each part with its own sign
+        // under every IntervalStyle (including `sql_standard`).
+        let sign = if microseconds < 0 { "-" } else { "+" };
+        let (secs, us) = (abs / 1_000_000, abs % 1_000_000);
+        format!("{months:+} mons {days:+} days {sign}{}:{:02}:{:02}.{us:06}", secs / 3600, secs / 60 % 60, secs % 60)
+    }
+
     /// The types each driver's queries have of their own, of the same fields ([`crate::pg_types`]).
     macro_rules! pg_values {
         ($driver:ident, $($types:tt)*) => {
@@ -970,20 +1020,7 @@ mod pg_types {
 
                 impl Wire<PgWire> for PgInterval {
                     fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                        // What Postgres 17 and later hold `-infinity` as, whose parts it doesn't read back.
-                        if (self.months, self.days, self.microseconds) == (i32::MIN, i32::MIN, i64::MIN) {
-                            return serializer.serialize_str("-infinity");
-                        }
-                        let abs = self.microseconds.unsigned_abs();
-                        // Explicit signs on every component ensure Postgres parses each part with its own sign
-                        // under every IntervalStyle (including `sql_standard`).
-                        let sign = if self.microseconds < 0 { "-" } else { "+" };
-                        let secs = abs / 1_000_000;
-                        let us = abs % 1_000_000;
-                        let hours = secs / 3600;
-                        let mins = (secs / 60) % 60;
-                        let sec = secs % 60;
-                        serializer.serialize_str(&format!("{:+} mons {:+} days {sign}{hours}:{mins:02}:{sec:02}.{us:06}", self.months, self.days))
+                        serializer.serialize_str(&interval_text((self.months, self.days, self.microseconds)))
                     }
                 }
 
@@ -1302,6 +1339,8 @@ mod pg_types {
 }
 
 #[cfg(feature = "postgres")]
+pub(crate) use pg_types::interval_text;
+#[cfg(feature = "postgres")]
 pub use pg_types::{
     pg_hex_wire, pg_int2vector_wire, pg_multirange_wire, pg_oidvector_wire, PgHexWire, PgInt2VectorWire, PgMultirangeWire, PgOidVectorWire, PgRangeText,
 };
@@ -1539,6 +1578,43 @@ mod tests {
         assert_eq!(sent(serde_json::json!([row("1.505", "00:00")])).unwrap_err(), "the parameter orders: the member price keeps 2 digits after the point, so 1.505 would be rounded");
         let one = held_rows("order", false, &Form::Any, &rules, &row("1", "23:59:59.9996")).0;
         assert_eq!(one.unwrap(), r#"{"at":"23:59:59.999","price":"1"}"#);
+    }
+
+    /// A level of JSON is a call of each check, so that one nested deep enough would overflow the stack.
+    #[test]
+    fn a_crates_own_value_is_checked_to_a_depth() {
+        let nested = |levels: usize| RawValue::from_string(format!("{{\"v\":{}\"]\\\"[\"{}}}", "[".repeat(levels), "]".repeat(levels))).unwrap();
+        let sent = |form: &Form, rules: &[(&str, Rule)], levels| held_rows("r", false, form, rules, &nested(levels)).0;
+        let fits = || Rule::Fits(Limit::Length { most: 9, bytes: false });
+        let text = || Rule::Text { limit: None, write: |text, _| Ok(text.to_owned()) };
+        for (form, rule) in [(Form::Any, Some(fits())), (Form::Any, Some(text())), (Form::Fields(&[("v", Form::Array(&Form::Any))]), None)] {
+            let rules: Vec<_> = rule.into_iter().map(|rule| ("v", rule)).collect();
+            assert!(sent(&form, &rules, 100).is_ok());
+            assert_eq!(sent(&form, &rules, 100_000).unwrap_err(), "the parameter r: the member v nests more than 127 levels");
+        }
+        // A member with nothing to check goes as it is.
+        assert!(sent(&Form::Fields(&[("v", Form::Any)]), &[], 500).is_ok());
+    }
+
+    /// A member read as a `String` is written from one in a row of the crate's own too, as the generated row's is.
+    #[cfg(all(feature = "postgres", feature = "mysql"))]
+    #[test]
+    fn a_crates_own_texts_are_written_as_the_database_reads_them() {
+        use crate::text::{mysql_member, pg_member, Date, Decimal, Instant, Interval};
+        let limit = Some(Limit::Fraction(0));
+        let rules = [("span", Rule::Text { limit, write: pg_member::<Interval> }), ("day", Rule::Text { limit: None, write: pg_member::<Date> })];
+        let sent = |rules: &[(&str, Rule)], row: serde_json::Value| held_rows("r", false, &Form::Any, rules, &row).0;
+        // A negative duration has its sign in front, which Postgres reads on no part.
+        assert_eq!(sent(&rules, serde_json::json!({ "span": "-PT1H0.9S", "day": "-000043-03-15" })).unwrap(), r#"{"day":"0044-03-15 BC","span":"+0 mons +0 days -1:00:00.000000"}"#);
+        assert_eq!(sent(&rules, serde_json::json!({ "span": null, "day": ["2026-12-29", null, "+010000-01-01"] })).unwrap(), r#"{"day":["2026-12-29",null,"10000-01-01"],"span":null}"#);
+        assert_eq!(sent(&rules, serde_json::json!({ "day": "tomorrow" })).unwrap_err(), r#"the parameter r: the member day can't be sent: "tomorrow" is no date, as 2026-12-29 is"#);
+        assert!(sent(&rules, serde_json::json!({ "span": "PT1.5H" })).is_err());
+        // The fraction a minute lends to is cut as the whole's, as the generated row's is, and a number is of seconds.
+        assert_eq!(sent(&rules, serde_json::json!({ "span": ["PT1M-0.9S", "90.500000000", 1.5] })).unwrap(), r#"{"span":["+0 mons +0 days +0:00:59.000000","+0 mons +0 days +0:01:30.000000",1.0]}"#);
+        let rules = [("at", Rule::Text { limit, write: mysql_member::<Instant<0>> }), ("n", Rule::Digits { narrows: false }), ("n", Rule::Text { limit: None, write: mysql_member::<Decimal> })];
+        assert_eq!(sent(&rules, serde_json::json!({ "at": "2026-12-29T23:59:59.9-05:00", "n": 1.5 })).unwrap(), r#"{"at":"2026-12-30 04:59:59+00:00","n":"1.5"}"#);
+        // MySQL would take one with no offset for the session's own time, and a date's text for another day.
+        assert!(sent(&rules, serde_json::json!({ "at": "2026-12-29T23:00:00" })).is_err() && sent(&rules, serde_json::json!({ "n": "1,5" })).is_err());
     }
 
     #[test]

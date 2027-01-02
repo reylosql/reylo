@@ -623,7 +623,13 @@ mod sqlite {
 #[cfg(all(feature = "bigdecimal", any(feature = "tiberius_0_13", feature = "clickhouse_0_15")))]
 pub(crate) fn plain(value: &::bigdecimal::BigDecimal, most: usize) -> Option<String> {
     let (digits, scale) = value.as_bigint_and_exponent();
-    let written = digits.magnitude().to_string();
+    plain_digits(digits.sign() == ::bigdecimal::num_bigint::Sign::Minus, &digits.magnitude().to_string(), scale, most)
+}
+
+/// [`plain`], of the digits `written`, the last `scale` of them after the point.
+#[cfg(any(feature = "mysql", feature = "tiberius_0_13", feature = "clickhouse_0_15"))]
+pub(crate) fn plain_digits(negative: bool, written: &str, scale: i64, most: usize) -> Option<String> {
+    let written = written.trim_start_matches('0');
     let kept = written.trim_end_matches('0');
     // How many digits stand after the point, fewer than none where zeros follow them.
     let after = if kept.is_empty() { 0 } else { i128::from(scale) - (written.len() - kept.len()) as i128 };
@@ -631,7 +637,7 @@ pub(crate) fn plain(value: &::bigdecimal::BigDecimal, most: usize) -> Option<Str
     if before.max(0) + after.max(0) > most as i128 {
         return None;
     }
-    let sign = if digits.sign() == ::bigdecimal::num_bigint::Sign::Minus { "-" } else { "" };
+    let sign = if negative && !kept.is_empty() { "-" } else { "" };
     let padded = format!("{}{kept}{}", "0".repeat((1 - before).max(0) as usize), "0".repeat((-after).max(0) as usize));
     let (whole, part) = padded.split_at(padded.len() - after.max(0) as usize);
     Some(format!("{sign}{whole}{}{part}", if part.is_empty() { "" } else { "." }))

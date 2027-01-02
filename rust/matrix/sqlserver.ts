@@ -1,7 +1,10 @@
 // Every kind of SQL Server value, in every place a statement can hold one, read and written through the Rust that
 // Reylo generates for tiberius, on a live server, and compared with the text the server gives for what it holds.
 //
-//   node rust/matrix/sqlserver.ts [--chrono] [--bless]
+//   node rust/matrix/sqlserver.ts [--chrono | --time | --text] [--bless]
+//
+// With --text, each decimal, date and time is a `String`, with no library of them on, and is held to its text in
+// ISO 8601 with its type's digits too.
 //
 // REYLO_TEST_SQLSERVER names the server, on which it makes a database `rust_matrix`, REYLO_ENGINE_PATH the reylo
 // binary, else target/debug/reylo, and SQLCMD the command that runs sqlcmd as an administrator. A value read is exact
@@ -14,13 +17,16 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { datesOf, hasText, project } from "./texts.ts";
 
 /** A type, its values as SQL, the text two values of it are compared by, the number a document writes where that is another, and how a Rust value `v` goes into a parameter. */
 type Case = { type: string; values: string[]; text?: string; held?: string; pass?: string; without?: ("param" | "json" | "column" | "where")[]; from?: string; within?: string[] };
 
 const bytes = "convert(varchar(max), convert(varbinary(max), v), 2)";
 const everyByte = `0x${Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).join("")}`;
-const cases: Record<string, Case> = {
+const flags = process.argv.slice(2);
+const dates = datesOf(flags), asText = dates === "text", bless = flags.includes("--bless");
+const all: Record<string, Case> = {
   bit: { type: "bit", values: ["0", "1"] },
   tinyint: { type: "tinyint", values: ["0", "255"] },
   smallint: { type: "smallint", values: ["-32768", "32767"] },
@@ -66,14 +72,18 @@ const cases: Record<string, Case> = {
   datetimeoffset_kept: { type: "datetimeoffset(0)", text: "convert(varchar(40), v, 121)", from: "datetimeoffset", values: ["'2026-12-31T23:59:59.9999999+05:30'"], within: ["2026-12-31 23:59:59 +05:30"] },
 };
 
+// A parameter borrows a text.
+const cases = asText ? Object.fromEntries(Object.entries(all).filter(([, c]) => hasText(c.type)).map(([k, c]) => [k, { ...c, pass: "&v" }])) : all;
+/** A value's text in ISO 8601, and how many digits of a second its type has. */
+const iso = (type: string) => (/^date$/.test(type) ? 0 : /^datetime$/.test(type) ? 3 : /^smalldatetime/.test(type) ? 0 : Number(/\((\d)\)/.exec(type)?.[1] ?? 7));
+
 const root = path.resolve(import.meta.dirname, "../..");
-const flags = process.argv.slice(2);
-const chrono = flags.includes("--chrono"), bless = flags.includes("--bless");
-const name = `sqlserver-${chrono ? "chrono" : "jiff"}`;
+const name = `sqlserver-${dates}`;
 const app = path.join(root, "target", "rust-matrix", name);
 const reylo = process.env.REYLO_ENGINE_PATH ?? path.join(root, "target/debug/reylo");
 rmSync(path.join(app, "sql"), { recursive: true, force: true });
 for (const dir of ["sql", "src"]) mkdirSync(path.join(app, dir), { recursive: true });
+if (asText) writeFileSync(path.join(app, ".reylo.yaml"), project());
 
 // The database: a table for each type, with a row for each value, and one its parameters write to.
 const url = process.env.REYLO_TEST_SQLSERVER!.replace(/\/\w+(\?|$)/, "/rust_matrix$1");
@@ -108,7 +118,7 @@ for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${s
 
 // The crate, whose features pick the Rust types.
 writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
-const features = ["tiberius_0_13", "macros", "uuid", ...(chrono ? ["chrono", "bigdecimal"] : ["jiff", "rust_decimal"])];
+const features = ["tiberius_0_13", "macros", "uuid", ...(asText ? [] : dates === "chrono" ? ["chrono", "bigdecimal"] : [dates, "rust_decimal"])];
 writeFileSync(
   path.join(app, "Cargo.toml"),
   `[package]
@@ -170,6 +180,8 @@ const functions = Object.entries(cases).map(([k, c]) => {
         let found = queries::${k}_list::filter!(list, "v = @v", v = ${c.pass ?? "v"}).run(db).await.map(|rows| rows.iter().map(|r| r.id).collect::<std::collections::BTreeSet<_>>()).map_err(|e| e.to_string());
         say("where", if plain == found { plain.map(|_| ()) } else { Err(format!("wrong: a statement finds {plain:?}, and a filter {found:?}")) });` : ""}
     } else { say("list", Err("unheld: ".into())); ${has("where") ? `say("where", Err("unheld: ".into()));` : ""} }` : ""}
+    ${asText && !c.from ? `let shown = ${/^(?:date|time|small)/.test(c.type) && c.type !== "smallmoney" ? `iso(one(db, &format!(${literal(`select convert(varchar(40), v, 126) from t_${k} where id = {id}`)})).await, ${iso(c.type)})` : "text.clone()"};
+    match (queries::${k}_column::Query { id }).run(db).await { Ok(row) => { let v = row.unwrap().v; say("text", if v == shown { Ok(()) } else { Err(format!("wrong: {shown} was read as {v}")) }) } ${failed("text")} }` : ""}
     ${has("json") ? `${c.held ? `let text = one(db, &format!(${literal(`select ${c.held} from t_${k} where id = {id}`)})).await;\n    ` : ""}match (queries::${k}_json::Query { id }).run(db).await { Ok(row) => { let result = ${goes("row.doc.unwrap().remove(0).v")}; say("json", result); } ${failed("json")} }` : ""}
 }`;
 });
@@ -188,6 +200,11 @@ fn same(want: &str, got: String) -> Result<(), String> {
     // A document's number may have fewer digits than the server's text of the double it is.
     let number = |text: &str| text.parse::<f64>().ok().map(f64::to_bits);
     if got == want || want.contains('e') && number(&got) == number(want) { Ok(()) } else { Err(format!("wrong: {want} was stored as {got}")) }
+}
+/// A date's or a time's text with a fraction of so many digits, which SQL Server leaves out where they are zeros.
+fn iso(text: String, digits: usize) -> String {
+    let at = if text.as_bytes().get(2) == Some(&b':') { 8 } else { 19 };
+    if digits == 0 || text.len() < at || text.as_bytes().get(at) == Some(&b'.') { text } else { format!("{}.{}{}", &text[..at], "0".repeat(digits), &text[at..]) }
 }
 /// One a cast doesn't hold is refused, and any other's refusal is its reason.
 fn refused(want: &str, e: reylo::tiberius::Error) -> Result<(), String> {

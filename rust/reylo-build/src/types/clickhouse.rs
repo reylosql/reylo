@@ -25,6 +25,10 @@ impl Types {
     pub(super) fn clickhouse(&mut self, t: &Type, place: &Place, at: Use) -> syn::Result<Shape> {
         let label = place.path.as_str();
         let crates = quote!(::reylo::clickhouse::types);
+        // A `String` reads and writes each of them itself.
+        if self.text_kind(t).is_some() {
+            return Ok(plain(quote!(::std::string::String)));
+        }
         Ok(plain(match &t.kind {
             Kind::Boolean(_) => quote!(bool),
             Kind::Integer(i) => match (i.bits, i.unsigned) {

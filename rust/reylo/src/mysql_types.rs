@@ -43,6 +43,69 @@ impl<'q> Encode<'q, MySql> for MySqlGeometry {
     }
 }
 
+/// A date or a time in one of MySQL's years, 0 to 9999. sqlx sends any that a `u16` holds, which MySQL takes for
+/// its zero date or for NULL, with no error.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct MySqlYears<T>(pub T);
+
+/// The year a value is sent in.
+#[doc(hidden)]
+pub trait SentYear {
+    fn year(&self) -> i32;
+}
+
+macro_rules! sent_years {
+    ($($(#[$on:meta])* $ty:ty => |$v:ident| $year:expr),* $(,)?) => {$(
+        $(#[$on])*
+        impl SentYear for $ty {
+            fn year(&self) -> i32 {
+                let $v = self;
+                $year
+            }
+        }
+    )*};
+}
+sent_years! {
+    #[cfg(feature = "chrono")] ::chrono::NaiveDate => |v| ::chrono::Datelike::year(v),
+    #[cfg(feature = "chrono")] ::chrono::NaiveDateTime => |v| ::chrono::Datelike::year(v),
+    #[cfg(feature = "chrono")] ::chrono::DateTime<::chrono::Utc> => |v| ::chrono::Datelike::year(v),
+    #[cfg(feature = "_time")] ::time::Date => |v| ::time::Date::year(*v),
+    #[cfg(feature = "_time")] ::time::PrimitiveDateTime => |v| ::time::PrimitiveDateTime::year(*v),
+    #[cfg(feature = "_time")] ::time::OffsetDateTime => |v| crate::moment::date_of(v.unix_timestamp().div_euclid(86_400) + crate::moment::days((1970, 1, 1))).0,
+}
+
+impl<T: Type<MySql>> Type<MySql> for MySqlYears<T> {
+    fn type_info() -> MySqlTypeInfo {
+        T::type_info()
+    }
+
+    fn compatible(ty: &MySqlTypeInfo) -> bool {
+        T::compatible(ty)
+    }
+}
+
+impl<'q, T: Encode<'q, MySql> + SentYear> Encode<'q, MySql> for MySqlYears<T> {
+    fn encode_by_ref(&self, buf: &mut ArgumentBuffer<'q, MySql>) -> Result<IsNull, BoxDynError> {
+        let year = self.0.year();
+        if !(0..=9999).contains(&year) {
+            return Err(format!("the year {year} is none of MySQL's, which are 0 to 9999").into());
+        }
+        self.0.encode_by_ref(buf)
+    }
+
+    fn produces(&self) -> Option<MySqlTypeInfo> {
+        self.0.produces()
+    }
+}
+
+impl<T: crate::fit::Fit<Sent = T>> crate::fit::Fit for MySqlYears<T> {
+    type Sent = Self;
+    fn fit(self, limit: crate::fit::Limit) -> Result<Self, String> {
+        self.0.fit(limit).map(MySqlYears)
+    }
+}
+
 /// Marker trait implemented only under `reylo`'s `sqlx_0_9` feature so generated code naming
 /// `MySqlVector` fails to compile on `sqlx_0_8` even if generated standalone before switching
 /// features.
@@ -128,6 +191,30 @@ impl<'q, S: Sqlx09Only> Encode<'q, MySql> for MySqlVectorCodec<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn a_year_past_mysqls_is_refused() {
+        let sent = |year| {
+            let day = ::chrono::NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
+            let at = day.and_hms_opt(0, 0, 0).unwrap();
+            [MySqlYears(day).encode_by_ref(&mut Vec::new()).is_ok(), MySqlYears(at).encode_by_ref(&mut Vec::new()).is_ok(), MySqlYears(at.and_utc()).encode_by_ref(&mut Vec::new()).is_ok()]
+        };
+        assert_eq!((sent(9999), sent(10_000), sent(65_535), sent(-1), sent(0)), ([true; 3], [false; 3], [false; 3], [false; 3], [true; 3]));
+    }
+
+    #[cfg(feature = "_time")]
+    #[test]
+    fn a_year_of_times_is_its_own() {
+        let day = ::time::Date::from_calendar_date(0, ::time::Month::January, 1).unwrap();
+        let (at, west) = (day.midnight(), ::time::UtcOffset::from_hms(-1, 0, 0).unwrap());
+        let sent = |value: &dyn SentYear| value.year();
+        assert_eq!((sent(&day), sent(&day.previous_day().unwrap()), sent(&at), sent(&at.assume_utc())), (0, -1, 0, 0));
+        // An instant is sent in UTC, where it may be past the years `time` holds.
+        let last = ::time::Date::from_calendar_date(9999, ::time::Month::December, 31).unwrap().with_hms(23, 30, 0).unwrap();
+        assert_eq!((sent(&last.assume_offset(west)), sent(&last.assume_utc())), (10_000, 9999));
+        assert!(MySqlYears(day).encode_by_ref(&mut Vec::new()).is_ok() && MySqlYears(last.assume_offset(west)).encode_by_ref(&mut Vec::new()).is_err());
+    }
 
     #[test]
     fn mysql_vector_decodes_le_f32_encodes_to_vector_text_and_refuses_non_finite() {

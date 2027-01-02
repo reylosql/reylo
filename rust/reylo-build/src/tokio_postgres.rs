@@ -10,7 +10,7 @@ use reylo_engine_core::types::{Kind, Type};
 
 /// A built-in type's id and its array's, by the name the analysis gives it, which names any other type with
 /// its schema.
-fn ids(name: &str) -> Option<(u32, u32)> {
+pub(crate) fn ids(name: &str) -> Option<(u32, u32)> {
     Some(match name {
         "bool" => (16, 1000),
         "bytea" => (17, 1001),

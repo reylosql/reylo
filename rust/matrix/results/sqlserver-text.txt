@@ -1,0 +1,5 @@
+sqlserver-text on tiberius 0.13: 260 exact, 6 refused, 0 wrong, 9 writes of a value whose read is refused
+
+refused | money | 549755813888 | column v: tiberius gives an amount of money past 549,755,813,887 as the nearest float: select it as a decimal (`cast(x as decimal(19, 4))`) to keep it | column, text
+refused | money | 922337203685477.5807 | column v: tiberius gives an amount of money past 549,755,813,887 as the nearest float: select it as a decimal (`cast(x as decimal(19, 4))`) to keep it | column, text
+refused | money | -922337203685477.5808 | column v: tiberius gives an amount of money past 549,755,813,887 as the nearest float: select it as a decimal (`cast(x as decimal(19, 4))`) to keep it | column, text

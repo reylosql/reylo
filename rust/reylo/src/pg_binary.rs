@@ -818,8 +818,7 @@ impl PgWrite for ::uuid::Uuid {
 
 /// The binary `numeric` of the decimal digits `digits`, the last `scale` of them after the point: the
 /// count of its base-10000 digits, the weight of the first, its sign and its scale, then the digits.
-#[cfg(any(feature = "rust_decimal", feature = "bigdecimal"))]
-fn write_numeric(negative: bool, digits: &str, scale: i64, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+pub(crate) fn write_numeric(negative: bool, digits: &str, scale: i64, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
     let too_long = || "a decimal of more digits than a Postgres numeric holds";
     let digits = digits.trim_start_matches('0');
     // The digits before the point, less than none where zeros follow it, filled out to a multiple of 4.

@@ -121,7 +121,7 @@ jobs:
           # oracle reads, the format's schema and examples the engine's tests and the oracle read, the validators'
           # measurements the engine's tests read, and this workflow and the scripts its jobs run reach every database.
           # The other workflows and their scripts run none of these jobs, so they reach none.
-          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|pgdg|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$|\.github/scripts/rust-filter-errors\.ts$)' <<<"$files"; then
+          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|pgdg|postgres-19-extensions|rust-demos|rust-drivers-check|rust-package-check|test-shard)\.sh$|\.github/scripts/rust-filter-errors\.ts$)' <<<"$files"; then
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -506,7 +506,9 @@ jobs:
           PG_CONTAINER: ${{ job.services.postgres.id }}
         run: docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
       - if: matrix.database == 'mysql'
-        run: node rust/matrix/matrix.ts sqlite
+        run: |
+          node rust/matrix/matrix.ts sqlite
+          node rust/matrix/matrix.ts sqlite --text
       - if: matrix.database == 'mysql'
         name: Send MySQL's values through both sqlx versions
         env:
@@ -514,16 +516,22 @@ jobs:
         run: |
           node rust/matrix/matrix.ts mysql
           node rust/matrix/matrix.ts mysql --chrono --sqlx 0.8
+          node rust/matrix/matrix.ts mysql --time
+          node rust/matrix/matrix.ts mysql --text
       - if: matrix.database == 'postgres'
         name: Send Postgres's values through both sqlx versions
         run: |
           node rust/matrix/matrix.ts postgres
           node rust/matrix/matrix.ts postgres --chrono --sqlx 0.8
+          node rust/matrix/matrix.ts postgres --time
+          node rust/matrix/matrix.ts postgres --text
       - if: matrix.database == 'postgres'
         name: Send Postgres's values through tokio-postgres
         run: |
           node rust/matrix/matrix.ts postgres --tokio-postgres
           node rust/matrix/matrix.ts postgres --tokio-postgres --chrono
+          node rust/matrix/matrix.ts postgres --tokio-postgres --time
+          node rust/matrix/matrix.ts postgres --tokio-postgres --text
       - if: matrix.database == 'sqlserver'
         name: Send SQL Server's values through tiberius
         env:
@@ -533,11 +541,15 @@ jobs:
           chmod +x "$RUNNER_TEMP/sqlcmd"
           SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts
           SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts --chrono
+          SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts --time
+          SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts --text
       - if: matrix.database == 'clickhouse'
         name: Send ClickHouse's values through the clickhouse crate
         run: |
           node rust/matrix/clickhouse.ts
           node rust/matrix/clickhouse.ts --chrono
+          node rust/matrix/clickhouse.ts --time
+          node rust/matrix/clickhouse.ts --text
       - if: always()
         run: sccache --show-stats
 

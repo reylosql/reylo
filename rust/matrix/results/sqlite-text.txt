@@ -1,0 +1,6 @@
+33 exact, 4 refused, 0 wrong, 2 writes of a value whose read is refused
+
+refused | date | 20000 | mismatched types; Rust type `alloc::string::String` (as SQL type `TEXT`) is not compatible with SQL type `INTEGER` | column
+refused | date | 20000 | the JSON at v holds "20000", which String can't: write it as text (`cast(x as text)`) to keep it | json
+refused | datetime | 1797843600 | mismatched types; Rust type `alloc::string::String` (as SQL type `TEXT`) is not compatible with SQL type `INTEGER` | column
+refused | datetime | 1797843600 | the JSON at v holds "1797843600", which String can't: write it as text (`cast(x as text)`) to keep it | json
