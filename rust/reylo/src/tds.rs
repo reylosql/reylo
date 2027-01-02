@@ -8,8 +8,9 @@
 
 #[cfg(any(feature = "chrono", feature = "_time"))]
 use crate::moment::Moment;
-use crate::moment::Parts;
+use crate::moment::{self, date_of, Parts};
 use crate::structured::JsonText;
+use crate::text::{InText, Kind, What};
 use crate::{BoxError, UnexpectedRow};
 use futures_core::stream::BoxStream;
 use futures_util::io::{AsyncRead, AsyncWrite};
@@ -225,28 +226,13 @@ fn day((year, month, day): (i32, u8, u8)) -> Read<i64> {
     if !(1..=9999).contains(&year) {
         return Err(format!("the year {year} isn't from 1 to 9999, as SQL Server's are").into());
     }
-    let (y, m) = (i64::from(year) - i64::from(month < 3), i64::from(month));
-    let of_year = (153 * ((m + 9) % 12) + 2) / 5 + i64::from(day) - 1;
-    Ok(y * 365 + y / 4 - y / 100 + y / 400 + of_year - 306)
-}
-
-/// The date `days` from 0001-01-01.
-fn date_of(days: i64) -> (i32, u8, u8) {
-    let days = days + 306;
-    let era = days.div_euclid(146_097);
-    let of_era = days.rem_euclid(146_097);
-    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year + year / 4 - year / 100);
-    let shifted = (5 * of_year + 2) / 153;
-    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
-    ((year + era * 400 + i64::from(month < 3)) as i32, month as u8, (of_year - (153 * shifted + 2) / 5 + 1) as u8)
+    Ok(moment::days((year, month, day)))
 }
 
 /// How many of `time`'s ticks a second has: tenths of a microsecond, the finest SQL Server keeps.
 const SECOND: u64 = 10_000_000;
 const DAY: i64 = 86_400 * SECOND as i64;
 /// 1900-01-01, from which a `datetime` counts its days.
-#[cfg(any(feature = "chrono", feature = "_time", feature = "migrate"))]
 const DAY_1900: i64 = 693_595;
 
 fn ticks((hour, minute, second, nanos): (u8, u8, u8, u32)) -> u64 {
@@ -629,7 +615,6 @@ impl<T: crate::Enum> TdsRead for TdsLabel<T> {
 }
 
 /// `value` with its last `scale` digits after the point.
-#[cfg(any(feature = "rust_decimal", feature = "bigdecimal", feature = "migrate"))]
 fn digits_of(value: i128, scale: u32) -> String {
     let (sign, digits) = (if value < 0 { "-" } else { "" }, format!("{:0>1$}", value.unsigned_abs(), scale as usize + 1));
     let (whole, fraction) = digits.split_at(digits.len() - scale as usize);
@@ -638,7 +623,6 @@ fn digits_of(value: i128, scale: u32) -> String {
 
 /// A `decimal`'s digits, or a `money`'s, which the driver gives as a float: exact below 2^39, where no two
 /// amounts are one float.
-#[cfg(any(feature = "rust_decimal", feature = "bigdecimal"))]
 fn exact(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<String>> {
     match (ty, data) {
         (_, ColumnData::Numeric(value)) => Ok(value.map(|n| digits_of(n.value(), u32::from(n.scale())))),
@@ -673,13 +657,11 @@ impl TdsRead for ::bigdecimal::BigDecimal {
 }
 
 /// `time` in tenths of a microsecond.
-#[cfg(any(feature = "chrono", feature = "_time", feature = "migrate"))]
 fn seven(time: Time) -> u64 {
     time.increments() * 10u64.pow(7 - u32::from(time.scale().min(7)))
 }
 
 /// A date's, a time's or both, as its parts.
-#[cfg(any(feature = "chrono", feature = "_time", feature = "migrate"))]
 fn parts(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<Parts>> {
     let date = |days: i64| Some(date_of(days));
     let of = |stamp: DateTime2| (i64::from(stamp.date().days()), seven(stamp.time()));
@@ -703,8 +685,42 @@ fn parts(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<Parts>> {
     })
 }
 
+/// How many digits a second has in the type of `data`.
+fn second_digits(data: &ColumnData<'static>) -> u8 {
+    match data {
+        ColumnData::DateTime(_) => 3,
+        ColumnData::Time(Some(v)) => v.scale(),
+        ColumnData::DateTime2(Some(v)) => v.time().scale(),
+        ColumnData::DateTimeOffset(Some(v)) => v.datetime2().time().scale(),
+        _ => 0,
+    }
+}
+
+impl<K: Kind> TdsRead for InText<K> {
+    fn read(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<Self>> {
+        if K::IS == What::Decimal {
+            return Ok(exact(ty, data)?.map(InText::new));
+        }
+        let Some(parts) = parts(ty, data)? else { return Ok(None) };
+        K::IS.write(parts, second_digits(data)).map_or_else(|| retyped(ty), |text| Ok(Some(InText::new(text))))
+    }
+}
+
+impl<K: Kind> TdsWrite for InText<K> {
+    fn value(&self) -> Read<Value<'_>> {
+        if K::IS == What::Decimal {
+            return Ok(Value::Decimal(crate::text::plain(&self.0, 38)?));
+        }
+        let parts = K::IS.parts(&self.0, false)?;
+        if parts.clock.is_some_and(|clock| clock.0 == 24) {
+            return Err(format!("{:?} is past 23:59:59.9999999, the last time of day SQL Server has", self.0).into());
+        }
+        Ok(Value::Time(parts))
+    }
+}
+
 #[cfg(any(feature = "chrono", feature = "_time"))]
-fn moment<T: Moment>(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<T>> {
+fn made<T: Moment>(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<T>> {
     let Some(parts) = parts(ty, data)? else { return Ok(None) };
     // Whether it takes a value with these parts at all.
     let any = Parts { date: parts.date.map(|_| (2000, 1, 1)), clock: parts.clock.map(|_| (0, 0, 0, 0)), east: parts.east.map(|_| 0) };
@@ -719,13 +735,7 @@ fn moment<T: Moment>(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<
 /// bytes in hexadecimal after `\x`, and a time as ISO 8601 writes it, with a space for its `T`.
 #[cfg(feature = "migrate")]
 pub(crate) fn text(ty: ColumnType, data: &ColumnData<'static>) -> Option<String> {
-    let digits = match data {
-        ColumnData::DateTime(_) => 3,
-        ColumnData::Time(v) => (*v)?.scale(),
-        ColumnData::DateTime2(v) => (*v)?.time().scale(),
-        ColumnData::DateTimeOffset(v) => (*v)?.datetime2().time().scale(),
-        _ => 0,
-    };
+    let digits = second_digits(data);
     if let Ok(parts) = parts(ty, data) {
         let Parts { date, clock, east } = parts?;
         let date = date.map(|(year, month, day)| format!("{year:04}-{month:02}-{day:02}"));
@@ -762,7 +772,7 @@ macro_rules! times {
     ($($ty:ty => |$v:ident| $parts:expr),* $(,)?) => {$(
         impl TdsRead for $ty {
             fn read(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<Self>> {
-                moment(ty, data)
+                made(ty, data)
             }
         }
         impl TdsWrite for $ty {

@@ -1,4 +1,4 @@
-3489 exact, 281 refused, 0 wrong, 50 of JSON with no schema, 219 writes of a value whose read is refused
+3523 exact, 281 refused, 0 wrong, 50 of JSON with no schema, 219 writes of a value whose read is refused
 
 refused | numeric | NaN | column v: NaN is no Rust decimal: read the column as text (`x::text`) to keep it | column, array, nested
 refused | numeric | NaN | column pair: NaN is no Rust decimal: read the column as text (`x::text`) to keep it | record

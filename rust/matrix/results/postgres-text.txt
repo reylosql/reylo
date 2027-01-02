@@ -1,0 +1,25 @@
+1548 exact, 76 refused, 0 wrong, 27 writes of a value whose read is refused
+
+refused | nummultirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, nested, nested_param, param
+refused | nummultirange | every value | grid_nummultirange_vs: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `vs::text`) or unnest it into a range array (as `array(select unnest(vs))`) | nested_record, nested_record_member
+refused | nummultirange | every value | pair_nummultirange_v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | record, record_member
+refused | tstzmultirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, nested, nested_param, param
+refused | tstzmultirange | every value | grid_tstzmultirange_vs: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `vs::text`) or unnest it into a range array (as `array(select unnest(vs))`) | nested_record, nested_record_member
+refused | tstzmultirange | every value | pair_tstzmultirange_v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | record, record_member
+refused | numrange | empty | an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
+refused | numrange | empty | the JSON at v holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | numrange | empty | the JSON at v[0][0] holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | nested_json
+refused | daterange | empty | an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
+refused | daterange | empty | the JSON at v holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | daterange | empty | the JSON at v[0][0] holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | nested_json
+refused | tstzrange | empty | an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
+refused | tstzrange | empty | the JSON at v holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | tstzrange | empty | the JSON at v[0][0] holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | nested_json
+refused | numeric_6_2 | 1.505 | the member v keeps 2 digits after the point, so 1.505 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_6_2 | -0.001 | the member v keeps 2 digits after the point, so -0.001 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_6_2 | 10000 | the member v holds 6 digits, 2 of them after the point, so 10000 is too large | member, record_member, member_array, nested_member
+refused | numeric_6_2 | 9999.995 | the member v keeps 2 digits after the point, so 9999.995 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_3_0 | 0.5 | the member v keeps 0 digits after the point, so 0.5 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_3_0 | 1000 | the member v holds 3 digits, 0 of them after the point, so 1000 is too large | member, record_member, member_array, nested_member
+refused | numeric_2_4 | 0.01 | the member v holds 2 digits, 4 of them after the point, so 0.01 is too large | member, record_member, member_array, nested_member
+refused | cents_domain | 1.505 | the member v keeps 2 digits after the point, so 1.505 would be rounded | member, record_member, member_array, nested_member

@@ -33,9 +33,12 @@ pub use reylo_macros::migrate;
 pub mod document;
 mod enums;
 mod exact;
-// What reads a date's text, which only a date library's feature calls.
-#[cfg_attr(not(all(any(feature = "chrono", feature = "_time"), any(feature = "_sqlx", feature = "tokio_postgres_0_7", feature = "tiberius_0_13"))), allow(dead_code))]
+// Each driver reads and writes some of these, and SQLite, whose dates are text already, none.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 mod moment;
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+#[doc(hidden)]
+pub mod text;
 mod structured;
 #[cfg(feature = "postgres")]
 mod pg_binary;
@@ -500,6 +503,7 @@ pub mod __private {
     #[cfg(feature = "macros")]
     pub use reylo_macros::list;
     pub use crate::fit::{fit_member, fit_param, Fit, Fitted, Limit};
+    pub use crate::text;
     pub use crate::json_schema::{checked, written, Checked, JsonSchema};
     pub use crate::structured::{given, held_rows, json_member, json_rest, json_text, mysql_wire, Form, pg_f32_vector, pg_json_array_wire, pg_wire, set_labels, set_text, set_wire, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetValue, SqliteWire, Wire};
     #[cfg(feature = "_sqlx")]
@@ -530,7 +534,7 @@ pub mod __private {
     #[cfg(all(feature = "postgres", feature = "_sqlx"))]
     pub use crate::row_order::read_row;
     #[cfg(feature = "mysql")]
-    pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, Sqlx09Only};
+    pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, MySqlYears, Sqlx09Only};
     #[cfg(all(feature = "postgres", feature = "pgvector"))]
     pub use crate::vector::{PgHalfVector, PgHalfVectorText, PgVector, PgVectorText};
     #[cfg(all(feature = "postgres", feature = "_sqlx", any(feature = "ipnetwork", feature = "ipnet")))]

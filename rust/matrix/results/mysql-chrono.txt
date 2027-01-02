@@ -1,4 +1,4 @@
-586 exact, 40 refused, 0 wrong, 4 of JSON with no schema, 20 writes of a value whose read is refused
+589 exact, 44 refused, 0 wrong, 4 of JSON with no schema, 20 writes of a value whose read is refused
 
 refused | json | every value | MySQL takes the parameter :v as a value here, not as a JSON document, so the JSON text bound for it would be stored or compared as a string: cast it, as in :v::json. | where
 refused | varchar_bin | every value | A column list says what each key holds: its type and `not null`. `collate` belongs to the table's definition. | member
@@ -24,6 +24,10 @@ refused | char_4 | 'ABCDE' | the member v holds 4 characters, and this one has 5
 refused | char_4 | 'ABCDE' | the parameter v holds 4 characters, and this one has 5 | cast
 refused | tinytext | repeat('a', 256) | error returned from database: 1406 (22001): Data too long for column 'v' at row 1 | member
 refused | nvarchar_4 | 'ABCD ' | the member v holds 4 characters, and this one has 5 | member
+refused | year_any | 26 | the member v holds 0 and the years 1901 to 2155, and this one is 26 | member
+refused | year_any | 100 | the member v holds 0 and the years 1901 to 2155, and this one is 100 | member
+refused | year_any | 1900 | the member v holds 0 and the years 1901 to 2155, and this one is 1900 | member
+refused | year_any | 2156 | the member v holds 0 and the years 1901 to 2155, and this one is 2156 | member
 refused | varbinary_2 | 0x010203 | the member v holds 2 bytes, and this one has 3 | member
 refused | varbinary_2 | 0x010203 | the parameter v holds 2 bytes, and this one has 3 | cast
 refused | binary_2 | 0x010203 | the member v holds exactly 2 bytes, and this one has 3 | member

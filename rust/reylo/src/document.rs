@@ -410,6 +410,18 @@ impl<DB> Text<DB> for String {
     }
 }
 
+/// The text a SQLite column declared a date or a time stores. It holds a text that reads as a number as that number,
+/// which is no date's.
+pub struct Stored;
+
+impl Text<Sqlite> for Stored {
+    type Value = String;
+    fn read(text: &str) -> Option<String> {
+        let number = text.bytes().all(|b| b"0123456789+-.eE".contains(&b)) && text.parse::<f64>().is_ok();
+        (!number).then(|| text.to_owned())
+    }
+}
+
 /// What a function that returns nothing gives, as `pg_notify` does, which Postgres writes as empty text.
 impl<DB> Text<DB> for () {
     type Value = Self;
@@ -676,59 +688,6 @@ mod postgres {
         format!("{}{digits}", if minus { "-" } else { "" }).parse().ok()
     }
 
-    /// An interval's months, days and microseconds, in the session's `intervalstyle`, of the two Postgres and other clients read:
-    /// `postgres`, as `1 year 2 mons -3 days +04:05:06.789`, and `iso_8601`, as `P1Y2M-3DT4H5M6.789S`.
-    fn interval(text: &str) -> Option<(i32, i32, i64)> {
-        let (mut months, mut days, mut micros) = (0i64, 0i64, 0i128);
-        // Seconds with a fraction, as microseconds, whose sign a `-0.5` has and its `0` doesn't.
-        let seconds = |text: &str| -> Option<i128> {
-            let (minus, digits) = text.strip_prefix('-').map_or((false, text), |digits| (true, digits));
-            let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-            let micros = whole.parse::<i128>().ok()?.checked_mul(1_000_000)? + i128::from(crate::moment::number(&format!("{fraction:0<6}"), 6)?);
-            Some(if minus { -micros } else { micros })
-        };
-        match text {
-            "infinity" => return Some((i32::MAX, i32::MAX, i64::MAX)),
-            "-infinity" => return Some((i32::MIN, i32::MIN, i64::MIN)),
-            _ => {}
-        }
-        if let Some(iso) = text.strip_prefix('P') {
-            let (date, clock) = iso.split_once('T').unwrap_or((iso, ""));
-            for (part, clock) in [(date, false), (clock, true)] {
-                for field in part.split_inclusive(|c: char| c.is_ascii_uppercase()) {
-                    let (number, unit) = field.split_at_checked(field.len() - 1)?;
-                    match (unit, clock) {
-                        ("Y", false) => months += number.parse::<i64>().ok()?.checked_mul(12)?,
-                        ("M", false) => months += number.parse::<i64>().ok()?,
-                        ("D", false) => days += number.parse::<i64>().ok()?,
-                        ("H", true) => micros += number.parse::<i128>().ok()?.checked_mul(3_600_000_000)?,
-                        ("M", true) => micros += number.parse::<i128>().ok()?.checked_mul(60_000_000)?,
-                        ("S", true) => micros += seconds(number)?,
-                        _ => return None,
-                    }
-                }
-            }
-        } else {
-            let mut fields = text.split(' ');
-            while let Some(field) = fields.next() {
-                if let Some((hours, rest)) = field.split_once(':') {
-                    let (minutes, rest) = rest.split_once(':')?;
-                    let clock = i128::from(hours.trim_start_matches(['+', '-']).parse::<u64>().ok()?) * 3_600_000_000 + minutes.parse::<i128>().ok()? * 60_000_000 + seconds(rest)?;
-                    micros += if hours.starts_with('-') { -clock } else { clock };
-                    continue;
-                }
-                let number = field.parse::<i64>().ok()?;
-                match fields.next()? {
-                    "year" | "years" => months += number.checked_mul(12)?,
-                    "mon" | "mons" => months += number,
-                    "day" | "days" => days += number,
-                    _ => return None,
-                }
-            }
-        }
-        Some((months.try_into().ok()?, days.try_into().ok()?, micros.try_into().ok()?))
-    }
-
     /// An hstore is an object of its keys, each value text or null, as the driver's own type.
     pub struct Hstore<T>(PhantomData<T>);
 
@@ -853,7 +812,8 @@ mod postgres {
     macro_rules! pg_values {
         ($driver:ident, $($types:tt)*) => {
             mod $driver {
-                use super::{all, cents, interval, numbers, points, Postgres, Ranged, Text};
+                use super::{all, cents, numbers, points, Postgres, Ranged, Text};
+                use crate::moment::interval;
                 use std::ops::Bound;
                 use $($types)*::{PgBox, PgCircle, PgCube, PgInterval, PgLSeg, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
                 #[cfg(any(feature = "chrono", feature = "_time"))]
@@ -966,7 +926,8 @@ mod postgres {
 
     #[cfg(test)]
     mod tests {
-        use super::{bounds, cents, interval, Text};
+        use super::{bounds, cents, Text};
+        use crate::moment::interval;
         use crate::pg_types::{PgCircle, PgCube, PgPath, PgPoint};
         use std::ops::Bound::{Excluded, Included, Unbounded};
 

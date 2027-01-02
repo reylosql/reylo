@@ -100,6 +100,36 @@ impl Hash for Number {
     }
 }
 
+/// How many lists and objects deep a value is read, each level a call.
+const DEEPEST: usize = 127;
+
+fn too_deep() -> String {
+    format!("nests more than {DEEPEST} levels")
+}
+
+/// `text`, JSON that a check goes on to walk level by level, where it nests no deeper than one is read. It is counted
+/// with no call for a level, which one nested deep enough would overflow the stack with.
+pub(crate) fn shallow(text: &str) -> Result<&str, String> {
+    if !text.starts_with(['[', '{']) {
+        return Ok(text);
+    }
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for byte in text.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b'[' | b'{' if !quoted => depth += 1,
+            b']' | b'}' if !quoted => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth > DEEPEST {
+            return Err(too_deep());
+        }
+    }
+    Ok(text)
+}
+
 impl Json {
     pub fn read(text: &RawValue) -> Result<Json, String> {
         Json::nested(text, 0)
@@ -107,8 +137,8 @@ impl Json {
 
     fn nested(text: &RawValue, depth: usize) -> Result<Json, String> {
         let json = |e: serde_json::Error| e.to_string();
-        if depth > 127 {
-            return Err("nests more than 127 levels".into());
+        if depth > DEEPEST {
+            return Err(too_deep());
         }
         let text = text.get();
         Ok(match text.as_bytes().first() {

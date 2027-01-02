@@ -24,6 +24,8 @@ pub enum Limit {
     Char,
     /// Postgres's `money`, in cents.
     Money,
+    /// MySQL's `YEAR`, which holds 0 and 1901 to 2155: it reads 26 as 2026 and any other year as NULL.
+    Year,
     /// A composite, by those of its fields that have a limit.
     Fields(&'static [(&'static str, Limit)]),
 }
@@ -145,6 +147,22 @@ fn length(text: &str, limit: Limit) -> Result<(), String> {
 fn bytes(held: usize, most: u64, exact: bool) -> Result<(), String> {
     let (held, s) = (held as u64, if most == 1 { "" } else { "s" });
     if held > most || exact && held < most { Err(format!("holds {}{most} byte{s}, and this one has {held}", if exact { "exactly " } else { "" })) } else { Ok(()) }
+}
+
+/// Refuses a year MySQL would store as another, or as NULL.
+fn year(year: i64) -> Result<(), String> {
+    if year == 0 || (1901..=2155).contains(&year) { Ok(()) } else { Err(format!("holds 0 and the years 1901 to 2155, and this one is {year}")) }
+}
+
+/// MySQL's `YEAR`.
+impl Fit for u16 {
+    type Sent = Self;
+    fn fit(self, limit: Limit) -> Result<Self, String> {
+        match limit {
+            Limit::Year => year(self.into()).map(|()| self),
+            _ => Ok(self),
+        }
+    }
 }
 
 impl Fit for String {
@@ -390,6 +408,13 @@ pub(crate) fn fit_json(text: &str, limit: Limit) -> Result<Cow<'_, str>, String>
             }
             bytes(written.len() / 2, most, exact).map(|()| text.into())
         }
+        (Some(b'-' | b'0'..=b'9'), Limit::Year) => year(serde_json::from_str(text).map_err(read)?).map(|()| text.into()),
+        (Some(b'"'), Limit::Year) => {
+            let written: String = serde_json::from_str(text).map_err(read)?;
+            year(written.trim().parse().map_err(|_| format!("holds a year, which {written} isn't"))?).map(|()| text.into())
+        }
+        // MySQL reads `true` as 1, the year 2001.
+        (Some(b't' | b'f' | b'{'), Limit::Year) => Err(format!("holds a year, which {text} isn't")),
         (Some(b'-' | b'0'..=b'9'), Limit::Money) => digits(text, 19, 2).map(|()| text.into()),
         // An amount as Postgres prints one, `$1,234.50` or `($5.00)`, or as plain digits.
         (Some(b'"'), Limit::Money) => {
@@ -463,6 +488,20 @@ mod tests {
         assert_eq!((held("0.0099", 2, 4), held("0.0100", 2, 4).is_err()), (Ok(()), true));
         assert_eq!((held("99900", 3, -2), held("150", 3, -2).is_err(), held("100000", 3, -2).is_err()), (Ok(()), true, true));
         assert_eq!(held("1.05", 2, 1), Err("keeps 1 digit after the point, so 1.05 would be rounded".into()));
+    }
+
+    #[test]
+    fn a_year_mysql_would_change_is_refused() {
+        for held in [0u16, 1901, 2026, 2155] {
+            assert_eq!(held.fit(Limit::Year), Ok(held));
+            assert!(fit_json(&held.to_string(), Limit::Year).is_ok() && fit_json(&format!("\"{held}\""), Limit::Year).is_ok());
+        }
+        for changed in [1u16, 26, 99, 100, 1900, 2156, 9999] {
+            assert_eq!(changed.fit(Limit::Year), Err(format!("holds 0 and the years 1901 to 2155, and this one is {changed}")));
+            assert!(fit_json(&changed.to_string(), Limit::Year).is_err() && fit_json(&format!("\"{changed}\""), Limit::Year).is_err());
+        }
+        assert!(fit_json("-1", Limit::Year).is_err() && fit_json("2026.5", Limit::Year).is_err() && fit_json("\"this year\"", Limit::Year).is_err() && fit_json("true", Limit::Year).is_err());
+        assert_eq!(fit_json("null", Limit::Year).unwrap(), "null");
     }
 
     #[test]

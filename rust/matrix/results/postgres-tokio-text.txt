@@ -1,0 +1,25 @@
+1568 exact, 56 refused, 0 wrong, 27 writes of a value whose read is refused
+
+refused | numrange | empty | column v: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, nested
+refused | numrange | empty | column pair: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | record
+refused | numrange | empty | column grid: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | nested_record
+refused | numrange | empty | column doc: the JSON at v holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | numrange | empty | column doc: the JSON at v[0][0] holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | nested_json
+refused | daterange | empty | column v: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, nested
+refused | daterange | empty | column pair: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | record
+refused | daterange | empty | column grid: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | nested_record
+refused | daterange | empty | column doc: the JSON at v holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | daterange | empty | column doc: the JSON at v[0][0] holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | nested_json
+refused | tstzrange | empty | column v: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, nested
+refused | tstzrange | empty | column pair: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | record
+refused | tstzrange | empty | column grid: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | nested_record
+refused | tstzrange | empty | column doc: the JSON at v holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | tstzrange | empty | column doc: the JSON at v[0][0] holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | nested_json
+refused | numeric_6_2 | 1.505 | error serializing parameter 0: the parameter input: the member v keeps 2 digits after the point, so 1.505 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_6_2 | -0.001 | error serializing parameter 0: the parameter input: the member v keeps 2 digits after the point, so -0.001 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_6_2 | 10000 | error serializing parameter 0: the parameter input: the member v holds 6 digits, 2 of them after the point, so 10000 is too large | member, record_member, member_array, nested_member
+refused | numeric_6_2 | 9999.995 | error serializing parameter 0: the parameter input: the member v keeps 2 digits after the point, so 9999.995 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_3_0 | 0.5 | error serializing parameter 0: the parameter input: the member v keeps 0 digits after the point, so 0.5 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_3_0 | 1000 | error serializing parameter 0: the parameter input: the member v holds 3 digits, 0 of them after the point, so 1000 is too large | member, record_member, member_array, nested_member
+refused | numeric_2_4 | 0.01 | error serializing parameter 0: the parameter input: the member v holds 2 digits, 4 of them after the point, so 0.01 is too large | member, record_member, member_array, nested_member
+refused | cents_domain | 1.505 | error serializing parameter 0: the parameter input: the member v keeps 2 digits after the point, so 1.505 would be rounded | member, record_member, member_array, nested_member

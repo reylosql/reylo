@@ -353,7 +353,9 @@ fn refusal(name: &str, dialect: Dialect, analysis: &Value, columns: &[Column]) -
     if let Some(name) = analysis["rewritten"]["order"].as_array().into_iter().flatten().filter_map(Value::as_str).find(numbered).filter(|_| dialect == Dialect::Clickhouse) {
         return Some(format!("it names a parameter {name}, as Reylo names a filter's: give it another name"));
     }
-    let why = if outer.is_null() {
+    let why = if outer.is_null() && matches!(analysis["kind"].as_str(), Some("insert" | "update" | "delete" | "merge")) {
+        format!("it writes, so run it as {name}::Query")
+    } else if outer.is_null() {
         match dialect {
             Dialect::Sqlserver => "Reylo adds to a statement it reads as one select, with no `option` or `for` at its end".to_string(),
             _ => "Reylo adds to a statement it reads as one select, and it doesn't read this one so".into(),
@@ -580,6 +582,21 @@ mod tests {
         let rewritten = rewrite(&sort.sql, &lex(&sort.sql, of(Dialect::Sqlserver)).unwrap(), Target::AtNumbered);
         let parts = sort.parts(Dialect::Sqlserver, &serde_json::json!({ "rewritten": rewritten, "columns": [{ "name": "id" }, { "name": "title" }] })).unwrap();
         parts.into_iter().map(|part| (part.by, part.pieces.iter().map(|(text, value)| format!("{text}#{value}")).collect::<String>() + &part.rest)).collect()
+    }
+
+    #[test]
+    fn a_statement_that_takes_no_clauses_says_why() {
+        let columns: Vec<Column> = serde_json::from_value(serde_json::json!([{ "name": "id", "type": { "kind": "integer" } }])).unwrap();
+        let why = |dialect, kind: &str, outer: Value| refusal("posts", dialect, &serde_json::json!({ "kind": kind, "outer": outer, "rewritten": { "order": [] } }), &columns).unwrap_or_default();
+        // `returning` gives a write a list too.
+        for kind in ["insert", "update", "delete", "merge"] {
+            assert_eq!(why(Dialect::Postgres, kind, Value::Null), "it writes, so run it as posts::Query");
+        }
+        assert!(why(Dialect::Postgres, "other", Value::Null).contains("doesn't read this one so") && why(Dialect::Sqlserver, "select", Value::Null).contains("`option`"));
+        for (said, reason) in [("limit", "a page of its own"), ("order", "sort with posts::order_by!"), ("picks", "`distinct on`"), ("lock", "locks the rows"), ("writes", "writes in its `with`")] {
+            assert!(why(Dialect::Postgres, "select", serde_json::json!({ (said): true })).contains(reason), "{said}");
+        }
+        assert_eq!(why(Dialect::Postgres, "select", serde_json::json!({})), "");
     }
 
     #[test]

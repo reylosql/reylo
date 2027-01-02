@@ -1,7 +1,9 @@
 // Every kind of ClickHouse value, in every place a statement can hold one, read and written through the Rust that
 // Reylo generates for the clickhouse crate, on a live server, and compared with the text the server gives for it.
 //
-//   node rust/matrix/clickhouse.ts [--chrono] [--bless]
+//   node rust/matrix/clickhouse.ts [--chrono | --time | --text] [--bless]
+//
+// With --text, each decimal, date and time is a `String`, with no library of them on.
 //
 // REYLO_TEST_CLICKHOUSE names the server, on which it makes a database `rust_matrix`, and REYLO_ENGINE_PATH the reylo
 // binary, else target/debug/reylo. Each value is read from one table and written to another, and is exact where the
@@ -13,21 +15,27 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { datesOf, hasText, project } from "./texts.ts";
 
 /** A type, its values as SQL, and how a Rust value `v` of it is compared with the server's `text`. */
 type Case = { type: string; values: string[]; own: string; kind?: "float" | "geometry" };
 
 const root = path.resolve(import.meta.dirname, "../..");
 const flags = process.argv.slice(2);
-const chrono = flags.includes("--chrono"), bless = flags.includes("--bless");
-const name = `clickhouse-${chrono ? "chrono" : "jiff"}`;
+const dates = datesOf(flags), asText = dates === "text", bless = flags.includes("--bless");
+const name = `clickhouse-${dates}`;
 
 const display = "v.to_string() == text";
 const float = (type: string) => `{ let text: ${type} = text.parse().unwrap(); v.to_bits() == text.to_bits() || v.is_nan() && text.is_nan() }`;
-const decimal = `v == text.parse::<reylo::clickhouse::types::${chrono ? "BigDecimal" : "Decimal"}>().unwrap()`;
-const instant = chrono ? `v.naive_utc() == chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").unwrap()` : `v == format!("{}Z", text.replace(' ', "T")).parse().unwrap()`;
+const decimal = asText ? display : `v == text.parse::<reylo::clickhouse::types::${dates === "chrono" ? "BigDecimal" : "Decimal"}>().unwrap()`;
+const instant = {
+  text: `v == format!("{}Z", text.replace(' ', "T"))`,
+  jiff: `v == format!("{}Z", text.replace(' ', "T")).parse().unwrap()`,
+  chrono: `v.naive_utc() == chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").unwrap()`,
+  time: `v == time::OffsetDateTime::parse(&format!("{}Z", text.replace(' ', "T")), &time::format_description::well_known::Rfc3339).unwrap()`,
+}[dates];
 const label = "v.label() == text";
-const cases: Record<string, Case> = {
+const all: Record<string, Case> = {
   int8: { type: "Int8", values: ["-128", "127", "0"], own: display },
   int16: { type: "Int16", values: ["-32768", "32767"], own: display },
   int32: { type: "Int32", values: ["-2147483648", "2147483647"], own: display },
@@ -72,6 +80,7 @@ const cases: Record<string, Case> = {
   polygon: { type: "Polygon", kind: "geometry", values: ["[[(1, 2), (3, 4)], [(5, 6)]]", "[]"], own: "true" },
   polygons: { type: "MultiPolygon", kind: "geometry", values: ["[[[(1, 2), (3, 4)]], [], [[]]]", "[]"], own: "true" },
 };
+const cases = asText ? Object.fromEntries(Object.entries(all).filter(([, c]) => hasText(c.type))) : all;
 const enumerated = (c: Case) => c.type.startsWith("Enum");
 /** The server's own text of `v` as a case compares it: a time in UTC, and bytes in hexadecimal. */
 const textOf = (c: Case, v: string) => (c.type.startsWith("DateTime") ? `toString(toTimeZone(${v}, 'UTC'))` : c.type.startsWith("Fixed") ? `hex(${v})` : `toString(${v})`);
@@ -91,7 +100,7 @@ const places = (c: Case): Record<string, Place> => {
   const each = (v: string, f: (v: string) => string) => (f("v") === "v" ? v : `${v}.into_iter().map(|v| ${f("v")}).collect::<Vec<_>>()`);
   const maybe = ({ leaf }: Made) => (v: string) => (geometry || leaf("v") === "v" ? leaf(v) : `${v}.map(|v| ${leaf("v")})`);
   const scalar = !geometry, low = scalar && !/^(Decimal|DateTime64|Enum)/.test(t), other = t === "UUID" ? "String" : "UUID";
-  const string = t === "String";
+  const string = t === "String" || asText;
   return {
     column: { column: "v", type: t, holds: "x", takes: (m) => (string ? "&v" : m.leaf("v")) },
     nullable: { column: "w", type: nullable, holds: `if(i = 1, ${none}, x)`, takes: (m) => (string ? "v.as_deref()" : maybe(m)("v")) },
@@ -143,6 +152,7 @@ const app = path.join(root, "target", "rust-matrix", name);
 const reylo = process.env.REYLO_ENGINE_PATH ?? path.join(root, "target/debug/reylo");
 rmSync(path.join(app, "sql"), { recursive: true, force: true });
 for (const dir of ["sql", "src"]) mkdirSync(path.join(app, dir), { recursive: true });
+if (asText) writeFileSync(path.join(app, ".reylo.yaml"), project());
 const statements = new Map<string, string>();
 for (const [k, c] of Object.entries(cases)) {
   for (const [place, p] of Object.entries(places(c))) {
@@ -161,7 +171,7 @@ for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${s
 
 // The crate, whose features pick the Rust types.
 writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
-const features = ["clickhouse_0_15", "macros", "uuid", ...(chrono ? ["chrono", "bigdecimal"] : ["jiff", "rust_decimal"])];
+const features = ["clickhouse_0_15", "macros", "uuid", ...(asText ? [] : dates === "chrono" ? ["chrono", "bigdecimal"] : [dates, "rust_decimal"])];
 writeFileSync(
   path.join(app, "Cargo.toml"),
   `[package]
@@ -173,7 +183,7 @@ edition = "2021"
 
 [dependencies]
 reylo = { path = ${JSON.stringify(path.join(root, "rust/reylo"))}, default-features = false, features = ${JSON.stringify(features)} }
-${chrono ? 'chrono = "0.4"\n' : ""}serde_json = "1"
+${{ chrono: 'chrono = "0.4"\n', time: 'time = { version = "0.3", features = ["parsing"] }\n', jiff: "", text: "" }[dates]}serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 `,
 );
@@ -202,7 +212,7 @@ const shown = (value: string) => (value.length > 60 ? `${value.slice(0, 57)}…`
 // A row read through a filter is the row, and a value a filter takes is the one a statement does.
 const filters = Object.entries(cases).filter(([k]) => statements.has(`${k}_column_read`)).map(([k, c]) => {
   const ids = "map(|rows| rows.iter().map(|r| r.id).collect::<std::collections::BTreeSet<_>>()).map_err(|e| e.to_string())";
-  const given = c.type === "String" ? "&v" : "v", plain = enumerated(c) ? "reylo::Enum::cast(v)" : given;
+  const given = c.type === "String" || asText ? "&v" : "v", plain = enumerated(c) ? "reylo::Enum::cast(v)" : given;
   const takes = statements.has(`${k}_where_read`);
   return `async fn ${k}_filtered(db: &Client, id: u32, value: &str) {
     let say = |place: &str, result: Result<(), String>| say(${literal(k)}, value, place, result);
