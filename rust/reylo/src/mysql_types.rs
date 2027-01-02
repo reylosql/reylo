@@ -70,9 +70,9 @@ sent_years! {
     #[cfg(feature = "chrono")] ::chrono::NaiveDate => |v| ::chrono::Datelike::year(v),
     #[cfg(feature = "chrono")] ::chrono::NaiveDateTime => |v| ::chrono::Datelike::year(v),
     #[cfg(feature = "chrono")] ::chrono::DateTime<::chrono::Utc> => |v| ::chrono::Datelike::year(v),
-    #[cfg(feature = "_time")] ::time::Date => |v| v.year(),
-    #[cfg(feature = "_time")] ::time::PrimitiveDateTime => |v| v.year(),
-    #[cfg(feature = "_time")] ::time::OffsetDateTime => |v| v.to_offset(::time::UtcOffset::UTC).year(),
+    #[cfg(feature = "_time")] ::time::Date => |v| ::time::Date::year(*v),
+    #[cfg(feature = "_time")] ::time::PrimitiveDateTime => |v| ::time::PrimitiveDateTime::year(*v),
+    #[cfg(feature = "_time")] ::time::OffsetDateTime => |v| crate::moment::date_of(v.unix_timestamp().div_euclid(86_400) + crate::moment::days((1970, 1, 1))).0,
 }
 
 impl<T: Type<MySql>> Type<MySql> for MySqlYears<T> {
@@ -201,6 +201,19 @@ mod tests {
             [MySqlYears(day).encode_by_ref(&mut Vec::new()).is_ok(), MySqlYears(at).encode_by_ref(&mut Vec::new()).is_ok(), MySqlYears(at.and_utc()).encode_by_ref(&mut Vec::new()).is_ok()]
         };
         assert_eq!((sent(9999), sent(10_000), sent(65_535), sent(-1), sent(0)), ([true; 3], [false; 3], [false; 3], [false; 3], [true; 3]));
+    }
+
+    #[cfg(feature = "_time")]
+    #[test]
+    fn a_year_of_times_is_its_own() {
+        let day = ::time::Date::from_calendar_date(0, ::time::Month::January, 1).unwrap();
+        let (at, west) = (day.midnight(), ::time::UtcOffset::from_hms(-1, 0, 0).unwrap());
+        let sent = |value: &dyn SentYear| value.year();
+        assert_eq!((sent(&day), sent(&day.previous_day().unwrap()), sent(&at), sent(&at.assume_utc())), (0, -1, 0, 0));
+        // An instant is sent in UTC, where it may be past the years `time` holds.
+        let last = ::time::Date::from_calendar_date(9999, ::time::Month::December, 31).unwrap().with_hms(23, 30, 0).unwrap();
+        assert_eq!((sent(&last.assume_offset(west)), sent(&last.assume_utc())), (10_000, 9999));
+        assert!(MySqlYears(day).encode_by_ref(&mut Vec::new()).is_ok() && MySqlYears(last.assume_offset(west)).encode_by_ref(&mut Vec::new()).is_err());
     }
 
     #[test]

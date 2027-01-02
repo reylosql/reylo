@@ -1,7 +1,7 @@
 // Every kind of SQL Server value, in every place a statement can hold one, read and written through the Rust that
 // Reylo generates for tiberius, on a live server, and compared with the text the server gives for what it holds.
 //
-//   node rust/matrix/sqlserver.ts [--chrono | --text] [--bless]
+//   node rust/matrix/sqlserver.ts [--chrono | --time | --text] [--bless]
 //
 // With --text, each decimal, date and time is a `String`, with no library of them on, and is held to its text in
 // ISO 8601 with its type's digits too.
@@ -17,7 +17,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { hasText, project } from "./texts.ts";
+import { datesOf, hasText, project } from "./texts.ts";
 
 /** A type, its values as SQL, the text two values of it are compared by, the number a document writes where that is another, and how a Rust value `v` goes into a parameter. */
 type Case = { type: string; values: string[]; text?: string; held?: string; pass?: string; without?: ("param" | "json" | "column" | "where")[]; from?: string; within?: string[] };
@@ -25,7 +25,7 @@ type Case = { type: string; values: string[]; text?: string; held?: string; pass
 const bytes = "convert(varchar(max), convert(varbinary(max), v), 2)";
 const everyByte = `0x${Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).join("")}`;
 const flags = process.argv.slice(2);
-const chrono = flags.includes("--chrono"), asText = flags.includes("--text"), bless = flags.includes("--bless");
+const dates = datesOf(flags), asText = dates === "text", bless = flags.includes("--bless");
 const all: Record<string, Case> = {
   bit: { type: "bit", values: ["0", "1"] },
   tinyint: { type: "tinyint", values: ["0", "255"] },
@@ -78,7 +78,7 @@ const cases = asText ? Object.fromEntries(Object.entries(all).filter(([, c]) => 
 const iso = (type: string) => (/^date$/.test(type) ? 0 : /^datetime$/.test(type) ? 3 : /^smalldatetime/.test(type) ? 0 : Number(/\((\d)\)/.exec(type)?.[1] ?? 7));
 
 const root = path.resolve(import.meta.dirname, "../..");
-const name = `sqlserver-${asText ? "text" : chrono ? "chrono" : "jiff"}`;
+const name = `sqlserver-${dates}`;
 const app = path.join(root, "target", "rust-matrix", name);
 const reylo = process.env.REYLO_ENGINE_PATH ?? path.join(root, "target/debug/reylo");
 rmSync(path.join(app, "sql"), { recursive: true, force: true });
@@ -118,7 +118,7 @@ for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${s
 
 // The crate, whose features pick the Rust types.
 writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
-const features = ["tiberius_0_13", "macros", "uuid", ...(asText ? [] : chrono ? ["chrono", "bigdecimal"] : ["jiff", "rust_decimal"])];
+const features = ["tiberius_0_13", "macros", "uuid", ...(asText ? [] : dates === "chrono" ? ["chrono", "bigdecimal"] : [dates, "rust_decimal"])];
 writeFileSync(
   path.join(app, "Cargo.toml"),
   `[package]

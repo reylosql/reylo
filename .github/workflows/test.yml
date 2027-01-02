@@ -516,18 +516,21 @@ jobs:
         run: |
           node rust/matrix/matrix.ts mysql
           node rust/matrix/matrix.ts mysql --chrono --sqlx 0.8
+          node rust/matrix/matrix.ts mysql --time
           node rust/matrix/matrix.ts mysql --text
       - if: matrix.database == 'postgres'
         name: Send Postgres's values through both sqlx versions
         run: |
           node rust/matrix/matrix.ts postgres
           node rust/matrix/matrix.ts postgres --chrono --sqlx 0.8
+          node rust/matrix/matrix.ts postgres --time
           node rust/matrix/matrix.ts postgres --text
       - if: matrix.database == 'postgres'
         name: Send Postgres's values through tokio-postgres
         run: |
           node rust/matrix/matrix.ts postgres --tokio-postgres
           node rust/matrix/matrix.ts postgres --tokio-postgres --chrono
+          node rust/matrix/matrix.ts postgres --tokio-postgres --time
           node rust/matrix/matrix.ts postgres --tokio-postgres --text
       - if: matrix.database == 'sqlserver'
         name: Send SQL Server's values through tiberius
@@ -538,12 +541,14 @@ jobs:
           chmod +x "$RUNNER_TEMP/sqlcmd"
           SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts
           SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts --chrono
+          SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts --time
           SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts --text
       - if: matrix.database == 'clickhouse'
         name: Send ClickHouse's values through the clickhouse crate
         run: |
           node rust/matrix/clickhouse.ts
           node rust/matrix/clickhouse.ts --chrono
+          node rust/matrix/clickhouse.ts --time
           node rust/matrix/clickhouse.ts --text
       - if: always()
         run: sccache --show-stats

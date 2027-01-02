@@ -706,8 +706,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             Driver::Clickhouse => quote!(),
         };
         let name = &param.name;
-        // What a cast MySQL makes itself holds, past which it would round the value.
-        let limit = param.cast.as_ref().filter(|cast| dialect == Dialect::Mysql && types::cuts(&param.ty, cast)).and_then(|_| types.limit(&param.ty));
+        // What a cast MySQL makes itself holds, past which it would round the value, and a YEAR column, which takes
+        // one year for another.
+        let limited = dialect == Dialect::Mysql && (types::is_year_column(&param.ty) || param.cast.as_ref().is_some_and(|cast| types::cuts(&param.ty, cast)));
+        let limit = if limited { types.limit(&param.ty) } else { None };
         let (ty, encode) = match own {
             Some(own) => {
                 let written = &own.ty;
@@ -2003,6 +2005,17 @@ mod tests {
         // Compared with a column of that type, a value finer than it is no mistake.
         let compared = serde_json::json!([{ "name": "price", "type": cast[0]["type"] }]);
         assert!(!module(super::Dialect::Mysql, &compared).contains("fit_param"));
+
+        // A year a YEAR column or a cast to YEAR would change, and not one compared with `year(d)`, which may be any.
+        let any = serde_json::json!({ "kind": "integer", "bits": 16, "label": "year" });
+        let stored = serde_json::json!({ "kind": "integer", "bits": 16, "min": "0", "max": "2155", "label": "year" });
+        for (param, held) in [(serde_json::json!({ "name": "y", "type": stored }), true), (serde_json::json!({ "name": "y", "type": any, "cast": "year" }), true), (serde_json::json!({ "name": "y", "type": any }), false)] {
+            let module = module(super::Dialect::Mysql, &serde_json::json!([param]));
+            assert_eq!(module.contains("fit_param(\"y\",::reylo::__private::Limit::Year,"), held, "{module}");
+        }
+        let rows = serde_json::json!([{ "name": "rows", "type": { "kind": "array", "element": { "type": { "kind": "struct", "fields": [{ "name": "y", "type": any }] } } } }]);
+        let written = module(super::Dialect::Mysql, &rows);
+        assert!(written.contains("fit_member::<_,S::Error>(\"y\",::reylo::__private::Limit::Year,value)"), "{written}");
     }
 
     /// Of the fallible conversions, a declared field takes one: a UUID from the bytes or the text that

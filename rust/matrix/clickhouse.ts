@@ -1,7 +1,7 @@
 // Every kind of ClickHouse value, in every place a statement can hold one, read and written through the Rust that
 // Reylo generates for the clickhouse crate, on a live server, and compared with the text the server gives for it.
 //
-//   node rust/matrix/clickhouse.ts [--chrono | --text] [--bless]
+//   node rust/matrix/clickhouse.ts [--chrono | --time | --text] [--bless]
 //
 // With --text, each decimal, date and time is a `String`, with no library of them on.
 //
@@ -15,20 +15,25 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { hasText, project } from "./texts.ts";
+import { datesOf, hasText, project } from "./texts.ts";
 
 /** A type, its values as SQL, and how a Rust value `v` of it is compared with the server's `text`. */
 type Case = { type: string; values: string[]; own: string; kind?: "float" | "geometry" };
 
 const root = path.resolve(import.meta.dirname, "../..");
 const flags = process.argv.slice(2);
-const chrono = flags.includes("--chrono"), asText = flags.includes("--text"), bless = flags.includes("--bless");
-const name = `clickhouse-${asText ? "text" : chrono ? "chrono" : "jiff"}`;
+const dates = datesOf(flags), asText = dates === "text", bless = flags.includes("--bless");
+const name = `clickhouse-${dates}`;
 
 const display = "v.to_string() == text";
 const float = (type: string) => `{ let text: ${type} = text.parse().unwrap(); v.to_bits() == text.to_bits() || v.is_nan() && text.is_nan() }`;
-const decimal = asText ? display : `v == text.parse::<reylo::clickhouse::types::${chrono ? "BigDecimal" : "Decimal"}>().unwrap()`;
-const instant = asText ? `v == format!("{}Z", text.replace(' ', "T"))` : chrono ? `v.naive_utc() == chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").unwrap()` : `v == format!("{}Z", text.replace(' ', "T")).parse().unwrap()`;
+const decimal = asText ? display : `v == text.parse::<reylo::clickhouse::types::${dates === "chrono" ? "BigDecimal" : "Decimal"}>().unwrap()`;
+const instant = {
+  text: `v == format!("{}Z", text.replace(' ', "T"))`,
+  jiff: `v == format!("{}Z", text.replace(' ', "T")).parse().unwrap()`,
+  chrono: `v.naive_utc() == chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").unwrap()`,
+  time: `v == time::OffsetDateTime::parse(&format!("{}Z", text.replace(' ', "T")), &time::format_description::well_known::Rfc3339).unwrap()`,
+}[dates];
 const label = "v.label() == text";
 const all: Record<string, Case> = {
   int8: { type: "Int8", values: ["-128", "127", "0"], own: display },
@@ -166,7 +171,7 @@ for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${s
 
 // The crate, whose features pick the Rust types.
 writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
-const features = ["clickhouse_0_15", "macros", "uuid", ...(asText ? [] : chrono ? ["chrono", "bigdecimal"] : ["jiff", "rust_decimal"])];
+const features = ["clickhouse_0_15", "macros", "uuid", ...(asText ? [] : dates === "chrono" ? ["chrono", "bigdecimal"] : [dates, "rust_decimal"])];
 writeFileSync(
   path.join(app, "Cargo.toml"),
   `[package]
@@ -178,7 +183,7 @@ edition = "2021"
 
 [dependencies]
 reylo = { path = ${JSON.stringify(path.join(root, "rust/reylo"))}, default-features = false, features = ${JSON.stringify(features)} }
-${chrono ? 'chrono = "0.4"\n' : ""}serde_json = "1"
+${{ chrono: 'chrono = "0.4"\n', time: 'time = { version = "0.3", features = ["parsing"] }\n', jiff: "", text: "" }[dates]}serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 `,
 );

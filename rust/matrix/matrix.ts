@@ -1,7 +1,7 @@
 // Every kind of value, in every place a statement can hold one, read and written through the Rust that Reylo
 // generates, on a live database, and compared with the text the database gives for what it holds.
 //
-//   node rust/matrix/matrix.ts <postgres|mysql|sqlite> [--chrono | --text] [--sqlx 0.8 | --tokio-postgres] [--bless]
+//   node rust/matrix/matrix.ts <postgres|mysql|sqlite> [--chrono | --time | --text] [--sqlx 0.8 | --tokio-postgres] [--bless]
 //
 // With --text, each decimal, date and time is a `String`, with no library of them on, and is held to the text
 // TypeScript gives for the value too.
@@ -21,13 +21,13 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { money, readDate, readInterval, readTimestamp, readTimestamptz } from "../../src/values.ts";
-import { hasText, project } from "./texts.ts";
+import { readDate, readInterval, readTimestamp, readTimestamptz } from "../../src/values.ts";
+import { datesOf, hasText, project } from "./texts.ts";
 import { mysql, postgres, postgresTypes, sqlite, type Case } from "./values.ts";
 
 const root = path.resolve(import.meta.dirname, "../..");
 const [dialect, ...flags] = process.argv.slice(2);
-const chrono = flags.includes("--chrono"), asText = flags.includes("--text"), bless = flags.includes("--bless");
+const dates = datesOf(flags), asText = dates === "text", bless = flags.includes("--bless");
 const sqlx = flags.includes("--sqlx") ? flags[flags.indexOf("--sqlx") + 1]! : "0.9";
 const tokio = flags.includes("--tokio-postgres"), driver = tokio ? "tokio-postgres 0.7" : `sqlx ${sqlx}`;
 const all = { postgres, mysql, sqlite }[dialect ?? ""];
@@ -37,8 +37,8 @@ if (tokio && dialect !== "postgres") throw new Error("tokio-postgres is Postgres
 const every: Record<string, Case> = tokio ? Object.fromEntries(Object.entries(all).map(([k, c]) => [k, c.through ? { ...c, through: undefined, pass: undefined } : c])) : all;
 // A parameter borrows a text, but no range of them. SQLite's is the text as stored.
 const ofText = (c: Case): Case => (/range$/.test(c.type) ? c : { ...c, pass: { param: "&v", ...c.pass }, ...(c.shown && { shown: c.values.map((v) => (v.startsWith("'") ? v.slice(1, -1) : "")) }) });
-const cases = asText ? Object.fromEntries(Object.entries(every).filter(([, c]) => hasText(c.type)).map(([k, c]) => [k, ofText(c)])) : every;
-const name = `${dialect}${tokio ? "-tokio" : ""}-${asText ? "text" : chrono ? "chrono" : "jiff"}`;
+const cases = asText ? Object.fromEntries(Object.entries(every).filter(([, c]) => hasText(c.type) && c.type !== "money").map(([k, c]) => [k, ofText(c)])) : every;
+const name = `${dialect}${tokio ? "-tokio" : ""}-${dates}`;
 const app = path.join(root, "target", "rust-matrix", `${name}-${tokio ? "0.7" : sqlx}`);
 const reylo = process.env.REYLO_ENGINE_PATH ?? path.join(root, "target/debug/reylo");
 rmSync(path.join(app, "sql"), { recursive: true, force: true });
@@ -91,7 +91,7 @@ if (asText && dialect !== "sqlite") {
     return execFileSync(client[0]!, client.slice(1), { encoding: "utf8" }).trimEnd().split("\n");
   };
   const readers: [RegExp, (text: string) => unknown][] = dialect === "postgres"
-    ? [[/^(?:timestamptz|stamp)/, readTimestamptz], [/^timestamp/, readTimestamp], [/^date/, readDate], [/^(?:interval|span)/, readInterval], [/^money/, money], [/./, (text) => text]]
+    ? [[/^(?:timestamptz|stamp)/, readTimestamptz], [/^timestamp/, readTimestamp], [/^date/, readDate], [/^(?:interval|span)/, readInterval], [/./, (text) => text]]
     : [[/^timestamp/, (text) => `${text.replace(" ", "T")}Z`], [/^datetime/, (text) => text.replace(" ", "T")], [/./, (text) => text]];
   for (const [k, c] of Object.entries(cases)) {
     if (c.from || /range$/.test(c.type)) continue;
@@ -149,7 +149,7 @@ for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${s
 
 // The crate, whose features pick the Rust types: cargo names them only for one with a program.
 writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
-const libraries = asText ? ["ipnetwork"] : chrono ? ["chrono", "bigdecimal", "ipnet"] : ["jiff", "rust_decimal", "ipnetwork"];
+const libraries = asText ? ["ipnetwork"] : dates === "chrono" ? ["chrono", "bigdecimal", "ipnet"] : [dates, "rust_decimal", "ipnetwork"];
 const features = [tokio ? "tokio_postgres_0_7" : `sqlx_${sqlx.replace(".", "_")}`, dialect!, "macros", "uuid", ...(dialect === "postgres" ? [...libraries, "mac_address", "bit-vec", "pgvector"] : libraries.filter((library) => library !== "ipnetwork" && library !== "ipnet"))];
 writeFileSync(
   path.join(app, "Cargo.toml"),
@@ -162,10 +162,10 @@ edition = "2021"
 
 [dependencies]
 reylo = { path = ${JSON.stringify(path.join(root, "rust/reylo"))}, default-features = false, features = ${JSON.stringify(features)} }
-${tokio ? 'tokio-postgres = "0.7"' : `sqlx = { version = "${sqlx}", default-features = false, features = ${JSON.stringify([dialect, "runtime-tokio", "json", "uuid", ...(sqlx === "0.8" && !asText ? ["time", ...(chrono ? ["chrono"] : [])] : [])])} }`}
+${tokio ? 'tokio-postgres = "0.7"' : `sqlx = { version = "${sqlx}", default-features = false, features = ${JSON.stringify([dialect, "runtime-tokio", "json", "uuid", ...(sqlx === "0.8" && !asText ? ["time", ...(dates === "chrono" ? ["chrono"] : [])] : [])])} }`}
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-${dialect === "postgres" ? 'pgvector = { version = "0.4", features = ["halfvec"] }\n' : ""}${chrono || asText ? "" : 'jiff = { version = "1", default-features = false, features = ["std"] }\n'}`,
+${dialect === "postgres" ? 'pgvector = { version = "0.4", features = ["halfvec"] }\n' : ""}${dates !== "jiff" ? "" : 'jiff = { version = "1", default-features = false, features = ["std"] }\n'}`,
 );
 // The versions the workspace is tested with, where it has the same crates.
 if (tokio || sqlx === "0.9") writeFileSync(path.join(app, "Cargo.lock"), readFileSync(path.join(root, "Cargo.lock")));

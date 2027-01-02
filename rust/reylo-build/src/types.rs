@@ -20,7 +20,7 @@ use crate::{Dates, Decimals, Dialect, Driver, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::config::{RustCodecs, RustDates, RustDecimal};
-use reylo_engine_core::types::{BytesType, IntegerType, Kind, Slot, StringType, StructType, Type};
+use reylo_engine_core::types::{Bounds, BytesType, IntegerType, Kind, Slot, StringType, StructType, Type};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod clickhouse;
@@ -428,6 +428,12 @@ fn holding(integers: impl Iterator<Item = (u32, bool)> + Clone) -> Option<Intege
 /// length, since one of a `text` is a `char` of any.
 pub(crate) fn cuts(t: &Type, written: &str) -> bool {
     !matches!(t.kind, Kind::String(_) | Kind::Bytes(_)) || written.contains('(')
+}
+
+/// Whether `t` is a value of a MySQL `YEAR` column, which its bounds say, and not of a function such as `year(d)`,
+/// whose year may be any.
+pub(crate) fn is_year_column(t: &Type) -> bool {
+    matches!(&t.kind, Kind::Integer(i) if i.bounds != Bounds::default()) && t.label.as_deref() == Some("year")
 }
 
 /// Default encoding for a leaf value `v` (a reference to the field's value).
@@ -2091,8 +2097,8 @@ impl Types {
     }
 
     /// The `reylo::__private::Limit` of a value of `t`, or of each element or bound of one: a decimal's digits, a
-    /// text's length, and a time's digits where it keeps fewer than the microsecond's six every time is written
-    /// with. SQLite holds a value to none.
+    /// text's length, MySQL's `YEAR`, and a time's digits where it keeps fewer than the microsecond's six every
+    /// time is written with. SQLite holds a value to none.
     pub(crate) fn limit(&self, t: &Type) -> Option<TokenStream2> {
         self.limit_under(t, 6)
     }
@@ -2108,6 +2114,7 @@ impl Types {
             }
             Kind::String(_) if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("char") => return Some(quote!(::reylo::__private::Limit::Char)),
             Kind::String(_) if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("name") => return Some(quote!(::reylo::__private::Limit::Length { most: 63, bytes: true })),
+            Kind::Integer(_) if self.dialect == Dialect::Mysql && t.label.as_deref() == Some("year") => return Some(quote!(::reylo::__private::Limit::Year)),
             Kind::String(StringType { size: Some(size), .. }) if self.dialect != Dialect::Sqlite => {
                 let (most, bytes) = (size.exact.or(size.max)?, size.unit.is_some());
                 return Some(quote!(::reylo::__private::Limit::Length { most: #most, bytes: #bytes }));
