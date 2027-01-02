@@ -1,17 +1,25 @@
 # Written by run.sh: the statements copied from ../internal/gen/testdata, the code generated for
 # them, the launcher, SQLite's database, and the module file of the oldest drivers.
 /alone/
+/reylo/
 /pgdb/
 /pgcodecs/
 /pgexact/
+/pgplain/
 /gisdb/
+/giscodecs/
 /mysqldb/
 /mysqlcodecs/
+/mysqlplain/
 /sqlitedb/
 /sqlitecodecs/
 /mssqldb/
 /mssqlcodecs/
+/clickhousedb/
+/clickhousecodecs/
+/clickhouseplain/
 /pagesdb/
+/mssqlplain/
 /.bin/
 /e2e.sqlite
 /setup.env

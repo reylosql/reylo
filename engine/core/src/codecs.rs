@@ -178,29 +178,34 @@ codecs! {
     /// value it can't hold. pgx's own types, `pgtype`'s, are for Postgres alone.
     GoCodecs {
         /// `pgtype.Numeric` on pgx, else a `string` of the number's exact text. shopspring's has no NaN
-        /// or infinity.
-        decimal: GoDecimal { Pgtype = "github.com/jackc/pgx/v5/pgtype.Numeric", String = "string", Shopspring = "github.com/shopspring/decimal.Decimal" },
+        /// or infinity, and a `float64` refuses a number it isn't exactly.
+        decimal: GoDecimal { Pgtype = "github.com/jackc/pgx/v5/pgtype.Numeric", String = "string", Shopspring = "github.com/shopspring/decimal.Decimal", Float64 = "float64" },
         /// The standard library's needs Go 1.27.
         uuid: GoUuid { Google = "github.com/google/uuid.UUID", Std = "uuid.UUID" },
-        /// `pgtype.Date` holds Postgres's infinities.
-        date: GoDate { Time = "time.Time", Civil = "cloud.google.com/go/civil.Date", Pgtype = "github.com/jackc/pgx/v5/pgtype.Date" },
+        /// `pgtype.Date` holds Postgres's infinities, and so does a `string`. A `string` of a date or a time
+        /// is ISO 8601's, and MySQL's its own.
+        date: GoDate { Time = "time.Time", Civil = "cloud.google.com/go/civil.Date", Pgtype = "github.com/jackc/pgx/v5/pgtype.Date", String = "string" },
         /// A time of day with no zone: `pgtype.Time` on pgx, else a `string` of its text. MySQL's `TIME`
         /// is a duration.
         time: GoTime { Pgtype = "github.com/jackc/pgx/v5/pgtype.Time", String = "string", Civil = "cloud.google.com/go/civil.Time" },
-        datetime: GoDateTime { Time = "time.Time", Civil = "cloud.google.com/go/civil.DateTime", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamp" },
-        instant: GoInstant { Time = "time.Time", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamptz" },
+        datetime: GoDateTime { Time = "time.Time", Civil = "cloud.google.com/go/civil.DateTime", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamp", String = "string" },
+        instant: GoInstant { Time = "time.Time", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamptz", String = "string" },
         /// Postgres's `interval`, and MySQL's `TIME`, which is a `time.Duration` already. An interval of
         /// months or days has no fixed length, so a `time.Duration` refuses it.
         duration: GoDuration { Pgtype = "github.com/jackc/pgx/v5/pgtype.Interval", Time = "time.Duration" },
         /// Postgres's `inet`. A `netip.Addr` refuses an address with a network's prefix length. A
         /// `cidr`, always a network, is a `netip.Prefix` either way.
         inet: GoInet { Prefix = "net/netip.Prefix", Addr = "net/netip.Addr" },
+        /// pgvector's `vector`. pgvector-go's brings its types for a `halfvec` and a `sparsevec`, the last
+        /// with no Go type otherwise. MySQL's `VECTOR` is always a `[]float32`.
+        vector: GoVector { Slice = "[]float32", Pgvector = "github.com/pgvector/pgvector-go.Vector" },
+        /// PostGIS's `geometry` and `geography`, and MySQL's `GEOMETRY`: the database's own bytes, or
+        /// go-geom's, with their SRID.
+        geometry: GoGeometry { Bytes = "[]byte", GoGeom = "github.com/twpayne/go-geom.T" },
     } only {
         zoned_datetime: "a date and time with its offset is always a `time.Time` in Go, so it takes no codec",
         bytes: "binary data is always a `[]byte` in Go, so it takes no codec",
         set: "a SET is always a slice of its labels in Go, so it takes no codec",
-        vector: "a vector is always a `[]float32` in Go, so it takes no codec",
-        geometry: "a geometry is always its database's own bytes in Go, a `[]byte`, so it takes no codec",
     }
 }
 

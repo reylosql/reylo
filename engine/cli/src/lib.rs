@@ -104,6 +104,11 @@ Flags:
   -h, --help               Print this help
   --version                Print the version";
 
+/// What the help of the command that Reylo's Go module runs lists too.
+const GO_USAGE: &str = "  generate:go              Write Go code beside each .sql file (preview)
+    --check                Fail where a file is missing or out of date
+    --url <url>            Use this database instead of the project's";
+
 pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<file.sql | directory | 'glob'> ...]
                       [-g <name>]... [--url <url>]
        reylo generate [<file.sql | directory | 'glob'> ...] [--url <url>]
@@ -282,8 +287,10 @@ const ALSO_KNOWN_AS: [(&str, &str); 3] = [("create", "migrate new"), ("generate"
 /// takes dim. Piped, it is the text alone.
 fn painted_usage(group: &str) -> String {
     use reylo_migrate::commands::paint;
+    // Run by Reylo's Go module, whose command it is.
+    let go = if group == "reylo" && generators::from_go() { GO_USAGE } else { "" };
     let name = regex::Regex::new(r"^(\s+)(--?[a-z-]+(?:, --[a-z-]+)?(?: [a-z]+)?|[a-z][a-z: -]*?)( [<\[]\S+)?(\s{2}.*)$").unwrap();
-    let lines = usage(group).lines().map(|line| {
+    let lines = usage(group).lines().flat_map(|line| (line == "  lsp                      Serve the language server for .sql files").then_some(go).into_iter().flat_map(str::lines).chain([line])).map(|line| {
         if let Some(rest) = line.strip_prefix("Usage: ") {
             return format!("{} {rest}", paint("bold", "Usage:"));
         }
@@ -893,6 +900,10 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
         "rust-tiberius" => RUST_TIBERIUS_USAGE,
         "rust-clickhouse" => RUST_CLICKHOUSE_USAGE,
         "blood" => blood::USAGE,
+        "go" => {
+            eprintln!("reylo: {}", generators::GO_MODULE);
+            return 2;
+        }
         _ => {
             eprintln!("reylo: unknown command {command}: the built-in generators are {}", generators::builtins("and"));
             return 2;

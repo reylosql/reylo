@@ -1,0 +1,175 @@
+# What the generated Go refuses of clickhouse's types: the codecs, the type, the value (* where no code is written for
+# the type) and the places, with the modes where only some refuse it. Every other value comes back exactly.
+defaults | bfloat16 | * | maptuples
+defaults | bools | * | maptuples
+defaults | date32 | '0001-01-01' | any array column compared dimensions key low lows map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+defaults | date32 | '1883-11-18' | any array column compared dimensions key low lows map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+defaults | date32 | '9999-12-31' | any array column compared dimensions key low lows map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+defaults | date32 | * | maptuples
+defaults | dates | * | maptuples
+defaults | datetime | * | maptuples
+defaults | datetime64_0 | '9999-12-31 23:59:59' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+defaults | datetime64_0 | * | maptuples
+defaults | datetime64_1 | * | maptuples
+defaults | datetime64_3 | '0001-01-01 00:00:00.001' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+defaults | datetime64_3 | '1677-09-21 00:12:43.144' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+defaults | datetime64_3 | '9999-12-31 23:59:59.999' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+defaults | datetime64_3 | * | maptuples
+defaults | datetime64_5 | * | maptuples
+defaults | datetime64_6 | '1969-12-31 18:59:59.500000' | any array column compared dimensions key map maplists maps nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+defaults | datetime64_6 | * | maptuples
+defaults | datetime64_7 | * | maptuples
+defaults | datetime64_8 | '1969-07-20 20:17:40.00000001' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+defaults | datetime64_8 | * | maptuples
+defaults | datetime64_9 | * | maptuples
+defaults | decimal128 | * | key maptuples
+defaults | decimal256 | * | key maptuples
+defaults | decimal32 | * | key maptuples
+defaults | decimal64 | * | key maptuples
+defaults | enum16 | * | maptuples
+defaults | enum8 | * | maptuples
+defaults | fixed | * | maptuples
+defaults | float32 | * | maptuples
+defaults | float64 | * | maptuples
+defaults | int128 | * | key maptuples unnamed unnameds
+defaults | int16 | * | maptuples
+defaults | int256 | * | key maptuples unnamed unnameds
+defaults | int32 | * | maptuples
+defaults | int64 | * | maptuples
+defaults | int8 | * | maptuples
+defaults | ipv4 | * | key maptuples
+defaults | ipv6 | * | key maptuples
+defaults | line | * | maptuples
+defaults | lines | * | maptuples
+defaults | newyork | * | maptuples
+defaults | point | * | maptuples
+defaults | polygon | * | maptuples
+defaults | polygons | * | maptuples
+defaults | ring | * | maptuples
+defaults | session | * | maptuples
+defaults | strings | * | maptuples
+defaults | times | * | maptuples
+defaults | uint128 | * | key maptuples unnamed unnameds
+defaults | uint16 | * | maptuples
+defaults | uint256 | * | key maptuples unnamed unnameds
+defaults | uint32 | * | maptuples
+defaults | uint64 | * | maptuples
+defaults | uint8 | * | maptuples
+defaults | uuids | * | maptuples
+library | bfloat16 | * | maptuples
+library | bools | * | maptuples
+library | date32 | '0001-01-01' | any array column compared dimensions key low lows map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+library | date32 | '1883-11-18' | any array column compared dimensions key low lows map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+library | date32 | '9999-12-31' | any array column compared dimensions key low lows map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+library | date32 | * | maptuples
+library | dates | * | maptuples
+library | datetime | * | maptuples
+library | datetime64_0 | '9999-12-31 23:59:59' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+library | datetime64_0 | * | maptuples
+library | datetime64_1 | * | maptuples
+library | datetime64_3 | '0001-01-01 00:00:00.001' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+library | datetime64_3 | '1677-09-21 00:12:43.144' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+library | datetime64_3 | '9999-12-31 23:59:59.999' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+library | datetime64_3 | * | maptuples
+library | datetime64_5 | * | maptuples
+library | datetime64_6 | '1969-12-31 18:59:59.500000' | any array column compared dimensions key map maplists maps nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+library | datetime64_6 | * | maptuples
+library | datetime64_7 | * | maptuples
+library | datetime64_8 | '1969-07-20 20:17:40.00000001' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+library | datetime64_8 | * | maptuples
+library | datetime64_9 | * | maptuples
+library | decimal128 | * | maptuples
+library | decimal256 | * | maptuples
+library | decimal32 | * | maptuples
+library | decimal64 | * | maptuples
+library | enum16 | * | maptuples
+library | enum8 | * | maptuples
+library | fixed | * | maptuples
+library | float32 | * | maptuples
+library | float64 | * | maptuples
+library | int128 | * | key maptuples unnamed unnameds
+library | int16 | * | maptuples
+library | int256 | * | key maptuples unnamed unnameds
+library | int32 | * | maptuples
+library | int64 | * | maptuples
+library | int8 | * | maptuples
+library | ipv4 | * | key maptuples
+library | ipv6 | * | key maptuples
+library | line | * | maptuples
+library | lines | * | maptuples
+library | newyork | * | maptuples
+library | point | * | maptuples
+library | polygon | * | maptuples
+library | polygons | * | maptuples
+library | ring | * | maptuples
+library | session | * | maptuples
+library | strings | * | maptuples
+library | times | * | maptuples
+library | uint128 | * | key maptuples unnamed unnameds
+library | uint16 | * | maptuples
+library | uint256 | * | key maptuples unnamed unnameds
+library | uint32 | * | maptuples
+library | uint64 | * | maptuples
+library | uint8 | * | maptuples
+library | uuids | * | maptuples
+plain | bfloat16 | * | maptuples
+plain | bools | * | maptuples
+plain | date32 | '0001-01-01' | any array column compared dimensions key low lows map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | date32 | '1883-11-18' | any array column compared dimensions key low lows map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | date32 | '9999-12-31' | any array column compared dimensions key low lows map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | date32 | * | maptuples
+plain | dates | * | maptuples
+plain | datetime | * | maptuples
+plain | datetime64_0 | '9999-12-31 23:59:59' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | datetime64_0 | * | maptuples
+plain | datetime64_1 | * | maptuples
+plain | datetime64_3 | '0001-01-01 00:00:00.001' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | datetime64_3 | '1677-09-21 00:12:43.144' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | datetime64_3 | '9999-12-31 23:59:59.999' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | datetime64_3 | * | maptuples
+plain | datetime64_5 | * | maptuples
+plain | datetime64_6 | '1969-12-31 18:59:59.500000' | any array column compared dimensions key map maplists maps nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | datetime64_6 | * | maptuples
+plain | datetime64_7 | * | maptuples
+plain | datetime64_8 | '1969-07-20 20:17:40.00000001' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | datetime64_8 | * | maptuples
+plain | datetime64_9 | * | maptuples
+plain | decimal128 | '-1.5' | any array dimensions map maplists nulls rows tuples unnamed unnamedlists unnameds
+plain | decimal128 | '9999999999999999999999999999.9999999999' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | decimal128 | * | maptuples
+plain | decimal256 | '-9999999999999999999999999999999999999999999999999999999999999999999999999999' | any array column compared dimensions key map maplists maps nullable nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | decimal256 | '100' | any array dimensions map maplists nulls rows tuples unnamed unnamedlists unnameds
+plain | decimal256 | * | maptuples
+plain | decimal32 | * | maptuples
+plain | decimal64 | '-0.999999999999999999' | any array column compared dimensions key map maplists maps nulls nulltuple rows simple tuple tuples unnamed unnamedlists unnameds values variant variants
+plain | decimal64 | * | maptuples
+plain | enum16 | * | maptuples
+plain | enum8 | * | maptuples
+plain | fixed | * | maptuples
+plain | float32 | * | maptuples
+plain | float64 | * | maptuples
+plain | int128 | * | key maptuples unnamed unnameds
+plain | int16 | * | maptuples
+plain | int256 | * | key maptuples unnamed unnameds
+plain | int32 | * | maptuples
+plain | int64 | * | maptuples
+plain | int8 | * | maptuples
+plain | ipv4 | * | key maptuples
+plain | ipv6 | * | key maptuples
+plain | line | * | maptuples
+plain | lines | * | maptuples
+plain | newyork | * | maptuples
+plain | point | * | maptuples
+plain | polygon | * | maptuples
+plain | polygons | * | maptuples
+plain | ring | * | maptuples
+plain | session | * | maptuples
+plain | strings | * | maptuples
+plain | times | * | maptuples
+plain | uint128 | * | key maptuples unnamed unnameds
+plain | uint16 | * | maptuples
+plain | uint256 | * | key maptuples unnamed unnameds
+plain | uint32 | * | maptuples
+plain | uint64 | * | maptuples
+plain | uint8 | * | maptuples
+plain | uuids | * | maptuples

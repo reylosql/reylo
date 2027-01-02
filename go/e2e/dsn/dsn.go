@@ -4,6 +4,8 @@ package dsn
 import (
 	"net/url"
 	"strings"
+
+	"github.com/ClickHouse/clickhouse-go/v2"
 )
 
 // MySQL is go-sql-driver/mysql's DSN for mysql://user:password@host:port/db, with its options.
@@ -36,3 +38,18 @@ func SQLServer(u string) string {
 
 // SQLite is the path of a file: URL.
 func SQLite(u string) string { return strings.TrimPrefix(u, "file:") }
+
+// ClickHouse is clickhouse-go's options for clickhouse+http://user:password@host:port/db: over HTTP, or where native is
+// the address of the same server's native interface, over that.
+func ClickHouse(u, native string) *clickhouse.Options {
+	p, err := url.Parse(strings.TrimPrefix(u, "clickhouse+"))
+	if err != nil {
+		panic(err)
+	}
+	password, _ := p.User.Password()
+	o := &clickhouse.Options{Protocol: clickhouse.HTTP, Addr: []string{p.Host}, Auth: clickhouse.Auth{Database: strings.TrimPrefix(p.Path, "/"), Username: p.User.Username(), Password: password}}
+	if native != "" {
+		o.Protocol, o.Addr = clickhouse.Native, []string{native}
+	}
+	return o
+}

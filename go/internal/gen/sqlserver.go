@@ -99,8 +99,10 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		}
 		// It holds only part of the numbers with as many digits as its largest.
 		return fmt.Sprintf("%s(%s, %q, %d, %d, %s)", use("reyloDecimal"), where, t.Label, t.Precision-t.Scale-1, t.Scale, text), nil
-	case "date", "datetime", "smalldatetime":
-		if own && t.Label != "date" {
+	case "date":
+		return param(t.Label), nil
+	case "datetime", "smalldatetime":
+		if own {
 			return kept(), nil
 		}
 		return fmt.Sprintf("%s(%q, %s)", use("reyloDateTime"), t.Label, bound), nil

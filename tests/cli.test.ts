@@ -592,6 +592,12 @@ test("reylo generate runs the generators .reylo.yaml configures, and each built-
   const kotlin = reylo(project(), ["generate:kotlin"]);
   assert.equal(kotlin.status, 2);
   assert.equal(kotlin.err, "reylo: unknown command reylo generate:kotlin: the built-in generators are reylo generate:typescript, reylo generate:rust-sqlx, reylo generate:rust-tokio-postgres, reylo generate:rust-tiberius and reylo generate:rust-clickhouse\n");
+  // Go's is its module's own command, which this one names however it is asked for.
+  for (const args of [["generate:go", "./..."], ["generate", "go"], ["generate", "-g", "go"]]) {
+    const go = reylo(project(), args);
+    assert.equal(go.status, 2);
+    assert.match(go.err, /^reylo(?: generate)?: generate:go runs from Reylo's Go module: go tool reylo generate:go \(after go get -tool github\.com\/reylosql\/reylo\/go\/cmd\/reylo\)\n$/);
+  }
 });
 
 test("reylo play is the playground's server, in JavaScript", () => {

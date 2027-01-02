@@ -1,0 +1,5 @@
+go:
+  codecs:
+    decimal: string
+    uuid: uuid.UUID
+    date: cloud.google.com/go/civil.Date

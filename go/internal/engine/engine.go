@@ -98,10 +98,14 @@ func install(base, cache, asset string) (string, error) {
 }
 
 // command runs the engine, telling it that its version is this module's, so that it runs as it is
-// rather than as the version a Cargo.lock above the working directory pins.
+// rather than as the version a Cargo.lock above the working directory pins, and which
+// program runs generate:go, which its help lists and a script of the project's may run.
 func command(bin string, args ...string) *exec.Cmd {
 	cmd := exec.Command(bin, args...)
 	cmd.Env = append(os.Environ(), "REYLO_VERSION_MATCHED=1")
+	if self, err := os.Executable(); err == nil {
+		cmd.Env = append(cmd.Env, "REYLO_GO_MODULE="+self)
+	}
 	return cmd
 }
 
@@ -164,8 +168,9 @@ func Call(dialect string, request any) ([]byte, error) {
 }
 
 // Analyze runs `reylo analyze --format generator` on files and returns its standard output, a line for
-// each statement: its file, its descriptor and the JSON Schemas its casts write. The engine writes each diagnostic
-// to stderr itself; its exit code is returned beside the output, 1 when a statement has a diagnostic.
+// each statement: its file, its descriptor and the JSON Schemas its casts write. The engine reads a statement from
+// reylo/.cache/ where that holds it, and writes each diagnostic to stderr itself; its exit code is returned beside the
+// output, 1 when a statement has an error, and 2 when the database gives no answer and the cache holds none.
 func Analyze(files []string, url string, stderr io.Writer) ([]byte, int, error) {
 	bin, err := Path()
 	if err != nil {

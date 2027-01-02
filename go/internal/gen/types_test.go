@@ -186,7 +186,7 @@ func TestRowParameterMembers(t *testing.T) {
 		{"mysql", Codecs{}, Slot{Type: set()}, `string {name: "x", value: r.X}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "decimal"}}, `string {name: "x", value: reyloMySQLDecimal(&r.X)}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "date"}}, `time.Time {name: "x", value: reyloDayText(r.X)}`},
-		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "datetime"}}, `string {name: "x", value: r.X}`},
+		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "datetime"}}, `string {name: "x", value: reyloStampArg("datetime", 6, &r.X)}`},
 		{"mysql", civil, Slot{Type: &Type{Kind: "datetime"}}, `civil.DateTime {name: "x", value: reyloCivilTimeArg(6, &r.X)}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "duration"}, Nullable: true}, `*time.Duration {name: "x", value: reyloMySQLTimeArg(6, r.X), null: true}`},
 		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "float"}}, `float64 {name: "x", value: reyloSQLiteReal(&r.X)}`},
@@ -419,7 +419,7 @@ func TestSharedTypes(t *testing.T) {
 		return Descriptor{Dialect: Dialect{Name: "postgres"}, SQL: "select 1", Params: []Slot{{Name: param, Type: settings(themes)}}}
 	}
 	names := []string{"a.sql", "b.sql", "c.sql", "d.sql", "e.sql"}
-	outs, err := Generate(pgx, Codecs{}, "db", names, []Descriptor{
+	outs, err := Generate(Codecs{}, "db", names, []Descriptor{
 		statement("a", "settings", `"light","dark"`), statement("b", "settings", `"dark","light"`), statement("c", "settings", `"light"`), statement("d", "prefs", `"light","dark"`),
 		{Dialect: Dialect{Name: "postgres"}, SQL: "select 1", Params: []Slot{{Name: "ids", Type: &Type{Kind: "json", Schema: []byte(`{"type":"array","items":{"type":"integer"}}`)}}}},
 	})
@@ -629,7 +629,7 @@ func TestStableNames(t *testing.T) {
 		return Descriptor{Dialect: Dialect{Name: "postgres"}, SQL: sql, Result: &Table{Cardinality: "many", Columns: []Slot{{Name: column, Type: typ}}}}
 	}
 	// A database's enum has every value a statement holds, though the first holds one alone.
-	outs, err := Generate(pgx, Codecs{}, "db", []string{"admins.sql", "users.sql"}, []Descriptor{
+	outs, err := Generate(Codecs{}, "db", []string{"admins.sql", "users.sql"}, []Descriptor{
 		statement("select role from users where role = 'admin'", "role", enum("public.user_role", "admin")), statement("select role,\n\t\"\"\n from users", "role", enum("public.user_role", "member", "admin")),
 	})
 	if err != nil {
@@ -645,7 +645,7 @@ func TestStableNames(t *testing.T) {
 		t.Errorf("the statement changed:\n%s", outs["users.sql.go"])
 	}
 	// Two statements whose names and columns make one name are told so.
-	_, err = Generate(pgx, Codecs{}, "db", []string{"get_user.sql", "get_user_profile.sql"}, []Descriptor{
+	_, err = Generate(Codecs{}, "db", []string{"get_user.sql", "get_user_profile.sql"}, []Descriptor{
 		statement("select 1", "profile_theme", enum("", "dark")), statement("select 1", "theme", enum("", "light")),
 	})
 	if err == nil || !strings.Contains(err.Error(), `get_user_profile.sql: column "theme" would declare the Go type GetUserProfileTheme, which get_user.sql declares: rename one of the two files`) {
@@ -691,7 +691,7 @@ func TestSentText(t *testing.T) {
 // TestNamesWithLineBreaks keeps a name the database or the statement gives in the comment it stands in.
 func TestNamesWithLineBreaks(t *testing.T) {
 	line := "a\nfunc init() {}\r//"
-	outs, err := Generate(pgx, Codecs{}, "db", []string{"q.sql"}, []Descriptor{{File: "q.sql", SQL: "select 1", Dialect: Dialect{Name: "postgres"}, Result: &Table{Cardinality: "one", Columns: []Slot{
+	outs, err := Generate(Codecs{}, "db", []string{"q.sql"}, []Descriptor{{File: "q.sql", SQL: "select 1", Dialect: Dialect{Name: "postgres"}, Result: &Table{Cardinality: "one", Columns: []Slot{
 		{Name: "a", Type: &Type{Kind: "enum", Label: "public." + line, Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "x"}}}},
 		{Name: "b", Type: &Type{Kind: "struct", Label: "public.b" + line, Fields: []Slot{{Name: "x", Type: &Type{Kind: "boolean"}, Nullable: true}}}},
 		{Name: "c", Comment: line, Type: &Type{Kind: "json", Schema: []byte(`{"type":"object","properties":{"k":{"type":"string"}}}`)}},

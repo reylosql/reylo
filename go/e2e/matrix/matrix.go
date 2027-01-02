@@ -6,6 +6,7 @@ package matrix
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -31,18 +32,20 @@ type Place struct {
 
 // Dialect is a database's types.
 type Dialect struct {
-	Name, Generator string
-	Modes           []string // the ways its drivers are run, each on a database of its own
-	Before          string   // what the schema needs first
-	Cases           []Case
-	Codecs          []Codecs
-	Literal         func(Case, string) string
-	Columns         func(Case) string // the columns of a case's table beside its id
-	Row             func(c Case, value string, null bool) string
-	Places          func(Case) []Place
-	Text            func(c Case, column string) string // a column as text that tells one value from another
-	Written         string                             // a column, %s, as the text a caller would write
-	Finer           map[string]time.Duration           // cases whose column keeps less than a time of their type, and what to add to a value for one it can't hold
+	Name    string
+	Modes   []string // the ways its drivers are run, each on a database of its own
+	Before  string   // what the schema needs first
+	Cases   []Case
+	Codecs  []Codecs
+	Literal func(Case, string) string
+	Columns func(Case) string // the columns of a case's table beside its id
+	Row     func(c Case, value string, null bool) string
+	Places  func(Case) []Place
+	Text    func(c Case, column string) string                                            // a column as text that tells one value from another
+	Written string                                                                        // a column, %s, as the text a caller would write
+	Finer   map[string]time.Duration                                                      // cases whose column keeps less than a time of their type, and what to add to a value for one it can't hold
+	Tables  func(Case) []string                                                           // the statements that make a case's tables, where they aren't Schema's
+	Own     func(c Case, v reflect.Value, text func(column string) (string, error)) error // how a value read differs from what its column holds, by the column's text
 }
 
 // Database is the name of a mode's database.
@@ -67,7 +70,7 @@ type Entry struct {
 }
 
 // Dialects are the databases.
-var Dialects = map[string]*Dialect{"postgres": postgres, "mysql": mysql, "sqlite": sqlite, "sqlserver": sqlserver}
+var Dialects = map[string]*Dialect{"postgres": postgres, "mysql": mysql, "sqlite": sqlite, "sqlserver": sqlserver, "clickhouse": clickhouse}
 
 // Schema makes a case's tables: in_ holds its values, each its own row, and the statements write to
 // nn_, whose v takes no null, and out_.
@@ -118,10 +121,11 @@ const (
 	shopspring = "github.com/shopspring/decimal.Decimal"
 	civil      = "cloud.google.com/go/civil."
 	pgxTypes   = "github.com/jackc/pgx/v5/pgtype."
+	goGeom     = "github.com/twpayne/go-geom.T"
 )
 
 var postgres = &Dialect{
-	Name: "postgres", Generator: "go-pgx", Finer: map[string]time.Duration{"seconds": time.Millisecond}, Written: "(%s)::text", Modes: []string{"cached", "described", "exec", "registered", "simple"},
+	Name: "postgres", Finer: map[string]time.Duration{"seconds": time.Millisecond}, Written: "(%s)::text", Modes: []string{"cached", "described", "exec", "registered", "simple"},
 	Before: `create extension if not exists vector;
 create extension if not exists postgis;
 create domain price as numeric check (value > 0);
@@ -227,6 +231,7 @@ create extension if not exists citext;
 		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "time": civil + "Time", "datetime": civil + "DateTime", "instant": pgxTypes + "Timestamptz", "duration": "time.Duration", "inet": "net/netip.Addr"}, ""},
 		{"exact", map[string]string{"decimal": "string", "date": pgxTypes + "Date", "datetime": pgxTypes + "Timestamp"}, ""},
 		{"nested", nil, "allow_nested_arrays: true\n"},
+		{"plain", map[string]string{"decimal": "float64", "date": "string", "datetime": "string", "instant": "string", "vector": "github.com/pgvector/pgvector-go.Vector", "geometry": goGeom}, ""},
 	},
 	Literal: quoted,
 	Columns: func(c Case) string {
@@ -303,7 +308,7 @@ func singly(c Case, document, list, as string) []Place {
 }
 
 var mysql = &Dialect{
-	Name: "mysql", Generator: "go-sql", Finer: map[string]time.Duration{"datetime": time.Millisecond}, Written: "cast(%s as char)", Modes: []string{"text", "parsed", "interpolated"}, Columns: plainColumns, Row: plainRow,
+	Name: "mysql", Finer: map[string]time.Duration{"datetime": time.Millisecond}, Written: "cast(%s as char)", Modes: []string{"text", "parsed", "interpolated"}, Columns: plainColumns, Row: plainRow,
 	Cases: []Case{
 		{"tinyint", "", "tinyint", []string{"-128", "127"}},
 		{"bools", "", "boolean", []string{"1", "0"}},
@@ -315,7 +320,7 @@ var mysql = &Dialect{
 		{"decimal65", "decimal", "decimal(65,30)", []string{"'99999999999999999999999999999999999.999999999999999999999999999999'"}},
 		{"date", "", "date", []string{"'2026-02-03'", "'1000-01-01'", "'9999-12-31'", "'0001-01-01'", "'2026-03-08'"}},
 		{"datetime", "", "datetime", []string{"'2026-02-03 04:05:06'", "'9999-12-31 23:59:59'"}},
-		{"datetime6", "", "datetime(6)", []string{"'2026-02-03 04:05:06.123456'", "'1000-01-01 00:00:00'", "'9999-12-31 23:59:59.999999'"}},
+		{"datetime6", "", "datetime(6)", []string{"'2026-02-03 04:05:06.123456'", "'1000-01-01 00:00:00'", "'0001-01-01 00:00:00'", "'9999-12-31 23:59:59.999999'"}},
 		{"timestamp6", "", "timestamp(6)", []string{"'2026-02-03 04:05:06.123456'", "'1970-01-02 00:00:01'", "'2037-01-19 03:14:07.499999'"}},
 		{"time6", "", "time(6)", []string{"'-26:04:05.5'", "'838:59:59'", "'-838:59:59'", "'00:00:00'", "'-00:00:00.000001'", "'23:59:59.999999'"}},
 		{"year", "", "year", []string{"2026", "0", "1901"}},
@@ -334,6 +339,7 @@ var mysql = &Dialect{
 	Codecs: []Codecs{
 		{Name: "defaults"},
 		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "datetime": civil + "DateTime"}, ""},
+		{"plain", map[string]string{"decimal": "float64", "date": "string", "datetime": "string", "geometry": goGeom}, ""},
 	},
 	Literal: written,
 	Text: func(c Case, column string) string {
@@ -346,7 +352,7 @@ var mysql = &Dialect{
 }
 
 var sqlite = &Dialect{
-	Name: "sqlite", Generator: "go-sql", Written: "'' || %s", Modes: []string{"modernc", "mattn", "ncruces"}, Columns: plainColumns, Row: plainRow,
+	Name: "sqlite", Written: "'' || %s", Modes: []string{"modernc", "mattn", "ncruces"}, Columns: plainColumns, Row: plainRow,
 	Cases: []Case{
 		{"ints", "", "integer", []string{"1", "-9223372036854775808", "9223372036854775807"}},
 		{"reals", "", "real", []string{"1.5", "-0.0", "9e999", "0.1"}},
@@ -397,7 +403,7 @@ var sqlite = &Dialect{
 }
 
 var sqlserver = &Dialect{
-	Name: "sqlserver", Generator: "go-sql",
+	Name:  "sqlserver",
 	Finer: map[string]time.Duration{"smalldatetime": 45 * time.Second, "datetime": time.Millisecond, "time3": 0, "datetime23": 400 * time.Microsecond, "offset3": 400 * time.Microsecond}, Written: "convert(nvarchar(200), %s, 126)", Modes: []string{"declared"}, Columns: plainColumns, Row: plainRow,
 	Cases: []Case{
 		{"tinyint", "", "tinyint", []string{"0", "255"}},
@@ -431,6 +437,7 @@ var sqlserver = &Dialect{
 	Codecs: []Codecs{
 		{Name: "defaults"},
 		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "time": civil + "Time", "datetime": civil + "DateTime"}, ""},
+		{"plain", map[string]string{"decimal": "float64", "date": "string", "datetime": "string"}, ""},
 	},
 	Literal: written,
 	Text: func(c Case, column string) string {

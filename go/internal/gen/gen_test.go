@@ -2,13 +2,16 @@ package gen
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -40,15 +43,15 @@ func readCodecs(t *testing.T, path string) (c Codecs) {
 
 // TestGolden writes each sample package from the descriptors the engine printed for its statements
 // (on its schema.sql), and compares every file with its golden copy. The statements with a codec's types are
-// written again with the Go types codecs.yaml names, and Postgres's with those exact.yaml does.
+// written again with the Go types codecs.yaml names, and with those exact.yaml and plain.yaml do where a dialect has one.
 func TestGolden(t *testing.T) {
 	for _, c := range []struct {
-		dir    string
-		target target
-		coded  string // the project file whose types it takes, or none
+		dir   string
+		coded string // the project file whose types it takes, or none
 	}{
-		{"postgres", pgx, ""}, {"mysql", sqlLib, ""}, {"sqlite", sqlLib, ""}, {"sqlserver", sqlLib, ""}, {"postgis", pgx, ""},
-		{"postgres", pgx, "codecs"}, {"postgres", pgx, "exact"}, {"mysql", sqlLib, "codecs"}, {"sqlite", sqlLib, "codecs"}, {"sqlserver", sqlLib, "codecs"},
+		{"postgres", ""}, {"mysql", ""}, {"sqlite", ""}, {"sqlserver", ""}, {"postgis", ""}, {"clickhouse", ""},
+		{"postgres", "codecs"}, {"postgres", "exact"}, {"mysql", "codecs"}, {"sqlite", "codecs"}, {"sqlserver", "codecs"}, {"postgis", "codecs"}, {"clickhouse", "codecs"},
+		{"postgres", "plain"}, {"mysql", "plain"}, {"sqlserver", "plain"}, {"clickhouse", "plain"},
 	} {
 		name, codecs := c.dir, Codecs{}
 		if c.coded != "" {
@@ -72,15 +75,15 @@ func TestGolden(t *testing.T) {
 			}
 			sort.Strings(files)
 			var ds []Descriptor
-			if c.coded != "" {
+			if c.coded != "" && c.dir != "clickhouse" {
 				files = slices.DeleteFunc(files, func(f string) bool {
-					return !slices.ContainsFunc([]string{"invoice", "order", "customer", "cast_limits", "insert_members"}, func(part string) bool { return strings.Contains(f, part) })
+					return !slices.ContainsFunc([]string{"invoice", "order", "customer", "cast_limits", "insert_members", "place", "codes_after"}, func(part string) bool { return strings.Contains(f, part) })
 				})
 			}
 			for _, f := range files {
 				ds = append(ds, descs[f])
 			}
-			outs, err := Generate(c.target, codecs, "db", files, ds)
+			outs, err := Generate(codecs, "db", files, ds)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,6 +103,11 @@ func TestGolden(t *testing.T) {
 				}
 				return
 			}
+			for name, src := range outs {
+				if other := otherCommand.FindString(string(src)); other != "" {
+					t.Errorf("%s names a command that isn't this one: %s", name, other)
+				}
+			}
 			entries, _ := os.ReadDir(golden)
 			if len(entries) != len(outs) {
 				t.Errorf("wrote %d files, golden has %d", len(outs), len(entries))
@@ -117,6 +125,9 @@ func TestGolden(t *testing.T) {
 		})
 	}
 }
+
+// otherCommand is a command of Reylo's in the code, but the one that writes it.
+var otherCommand = regexp.MustCompile("reylo (?:generate(?:[^:]|:[^g]|:g[^o])|analyze|run|sql).*")
 
 func TestAnalysisPaths(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -169,20 +180,20 @@ func TestJSONFields(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for target, dialect := range map[target]string{pgx: "postgres", sqlLib: "sqlite"} {
+		for _, dialect := range []string{"postgres", "sqlite"} {
 			for path, d := range map[string]Descriptor{
 				"row":    {Result: &Table{Cardinality: "one", Columns: fields}},
 				"output": {Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "profile", Type: &Type{Kind: "json", Schema: schema}}}}},
 				"input":  {Params: []Slot{{Name: "profile", Type: &Type{Kind: "struct", Fields: fields}}}, Result: &Table{Cardinality: "none"}},
 			} {
 				d.Dialect.Name = dialect
-				_, err := Generate(target, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
+				_, err := Generate(Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 				want := "encoding/json"
 				if key == "X姓名" {
 					want = "both the Go field X姓名"
 				}
 				if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), fmt.Sprintf("%q", key)) {
-					t.Errorf("%s %s %q: got %v, want %s and the key", target, path, key, err, want)
+					t.Errorf("%s %s %q: got %v, want %s and the key", dialect, path, key, err, want)
 				}
 			}
 		}
@@ -195,7 +206,7 @@ func TestOptionalKeys(t *testing.T) {
 	schema := json.RawMessage(`{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"raw":{},"nick":{"type":["string","null"]}}}`)
 	d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: schema}}}}}
 	d.Dialect.Name = "postgres"
-	files, err := Generate(pgx, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
+	files, err := Generate(Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +227,7 @@ func TestOtherKeys(t *testing.T) {
 	schema := json.RawMessage(`{"type":"object","additionalProperties":{"type":"object","properties":{"at":{"type":"string"}},"required":["at"],"additionalProperties":false},"required":["id"],"properties":{"id":{"type":"string"},"additional_properties":{"type":"boolean"}}}`)
 	d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: schema}}}}}
 	d.Dialect.Name = "postgres"
-	files, err := Generate(pgx, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
+	files, err := Generate(Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +253,7 @@ func TestConstantNames(t *testing.T) {
 	} {
 		d := Descriptor{Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "doc", Type: &Type{Kind: "json", Schema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{` + properties + `}}`)}}}}}
 		d.Dialect.Name = "postgres"
-		files, err := Generate(pgx, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
+		files, err := Generate(Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -268,7 +279,7 @@ func TestEnumTypeNames(t *testing.T) {
 		{Name: "sort", Type: &Type{Kind: "enum", Label: "public.job_kind", Of: of, Values: []EnumValue{{Value: "cron"}}}},
 	}
 	d := Descriptor{Dialect: Dialect{Name: "postgres"}, Result: &Table{Cardinality: "one", Columns: columns}}
-	files, err := Generate(pgx, Codecs{}, "db", []string{"job.sql"}, []Descriptor{d})
+	files, err := Generate(Codecs{}, "db", []string{"job.sql"}, []Descriptor{d})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,27 +291,51 @@ func TestEnumTypeNames(t *testing.T) {
 	}
 }
 
-// TestTargets refuses a database a generator doesn't write for, naming the one that does.
-func TestTargets(t *testing.T) {
-	for _, c := range []struct {
-		target  target
-		dialect string
-		want    string
-	}{
-		{pgx, "postgres", ""},
-		{pgx, "mysql", "reylo generate go-sql"},
-		{sqlLib, "mysql", ""},
-		{sqlLib, "sqlite", ""},
-		{sqlLib, "sqlserver", ""},
-		{sqlLib, "postgres", "reylo generate go-pgx"},
-		{sqlLib, "clickhouse", "no Go generator"},
+// TestPackageName reads a package's name from files that no build here takes.
+func TestPackageName(t *testing.T) {
+	for name, want := range map[string]string{"main_windows.go": "main", "a_plan9.go": "main", "tools.go": "report", "script.go": "report"} {
+		dir := filepath.Join(t.TempDir(), "report")
+		body := map[string]string{"tools.go": "//go:build tools\n\npackage tools\n", "script.go": "//go:build ignore\n\npackage main\n"}[name]
+		if body == "" {
+			body = "package main\n"
+		}
+		if err := errors.Join(os.Mkdir(dir, 0o755), os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := packageOf(dir); err != nil || got != want {
+			t.Errorf("beside %s alone, the package is %s %v, not %s", name, got, err, want)
+		}
+	}
+}
+
+// TestShownURL leaves a password out of what a build's log keeps.
+func TestShownURL(t *testing.T) {
+	for given, want := range map[string]string{
+		"sqlite:./app.db": "sqlite:./app.db", "postgres://u@h/db?sslmode=require&x=1": "'postgres://u@h/db?sslmode=require&x=1'",
+		"postgres://u:secret@h/db": "<url>", "mysql://h/db?user=u&password=secret": "<url>", "postgres://u:se%cret@h/db": "<url>",
 	} {
-		err := c.target.takes(c.dialect)
-		switch {
-		case c.want == "" && err != nil:
-			t.Errorf("%s refused %s: %v", c.target, c.dialect, err)
-		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
-			t.Errorf("%s on %s: got %v, want an error naming %q", c.target, c.dialect, err, c.want)
+		if got := shownURL(given); got != want {
+			t.Errorf("%s is shown as %s, not %s", given, got, want)
+		}
+	}
+}
+
+// TestDrivers writes each database's statements for its own driver, and refuses a database that has none.
+func TestDrivers(t *testing.T) {
+	for dialect, want := range map[string]string{
+		"postgres": "github.com/jackc/pgx/v5", "mysql": "database/sql", "sqlite": "database/sql", "sqlserver": "database/sql",
+		"clickhouse": "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "duckdb": "",
+	} {
+		d := Descriptor{Dialect: Dialect{Name: dialect}, SQL: "select 1", Result: &Table{Cardinality: "none"}}
+		outs, err := Generate(Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
+		if want == "" {
+			if err == nil || !strings.Contains(err.Error(), "doesn't write duckdb's statements yet") {
+				t.Errorf("%s: %v", dialect, err)
+			}
+			continue
+		}
+		if src := string(outs["reylo.go"]); err != nil || !strings.HasPrefix(src, "// Code generated by reylo generate:go. DO NOT EDIT.\n") || !strings.Contains(src, strconv.Quote(want)) {
+			t.Errorf("%s: not on %s, %v", dialect, want, err)
 		}
 	}
 }
@@ -309,25 +344,24 @@ func TestTargets(t *testing.T) {
 func TestMethodNames(t *testing.T) {
 	text := &Type{Kind: "string"}
 	for _, c := range []struct {
-		target target
-		param  string
-		card   string
-		want   string
+		dialect string
+		param   string
+		card    string
+		want    string
 	}{
-		{pgx, "run", "none", "method of RQuery"},
-		{pgx, "queue", "one", "method of RQuery"},
-		{sqlLib, "queue", "one", ""},
-		{sqlLib, "all", "many", "method of RQuery"},
-		{sqlLib, "all", "one", ""},
+		{"postgres", "run", "none", "method of RQuery"},
+		{"postgres", "queue", "one", "method of RQuery"},
+		{"sqlite", "queue", "one", ""},
+		{"sqlite", "all", "many", "method of RQuery"},
+		{"sqlite", "all", "one", ""},
 	} {
-		dialect := map[target]string{pgx: "postgres", sqlLib: "sqlite"}[c.target]
-		d := Descriptor{Dialect: Dialect{Name: dialect}, SQL: "select 1", Params: []Slot{{Name: c.param, Type: text}}, Result: &Table{Cardinality: c.card}}
+		d := Descriptor{Dialect: Dialect{Name: c.dialect}, SQL: "select 1", Params: []Slot{{Name: c.param, Type: text}}, Result: &Table{Cardinality: c.card}}
 		if c.card != "none" {
 			d.Result.Columns = []Slot{{Name: "x", Type: text}}
 		}
-		_, err := Generate(c.target, Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
+		_, err := Generate(Codecs{}, "db", []string{"r.sql"}, []Descriptor{d})
 		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
-			t.Errorf("%s :%s on %s: got %v, want %q", c.target, c.param, c.card, err, c.want)
+			t.Errorf("%s :%s on %s: got %v, want %q", c.dialect, c.param, c.card, err, c.want)
 		}
 	}
 }
@@ -352,44 +386,93 @@ func TestPackageFiles(t *testing.T) {
 			t.Errorf("the directory holds %v, want %v", got, names)
 		}
 	}
-	src := func(s string) []byte { return []byte(header + " go-sql. DO NOT EDIT.\n\npackage db\n// " + s + "\n") }
+	write := func(outs map[string][]byte) string {
+		t.Helper()
+		of, err := changed(dir, outs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var said []string
+		for _, c := range of {
+			said = append(said, filepath.Base(c.path)+" "+c.why)
+			if err := c.write(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return strings.Join(said, ", ")
+	}
+	src := func(s string) []byte { return []byte(header + ". DO NOT EDIT.\n\npackage db\n// " + s + "\n") }
 	put("a.sql", "select 1")
 	put("b.sql", "select 2")
 	put("db.go", "package db\n")
 
+	// None of these is the package's, and each comes before its own file.
+	aside := map[string]string{
+		"_gen.go": "package main\n", ".gen.go": "package main\n", "a_plan9.go": "package plan\n", "aa.go": "//go:build ignore\n\npackage main\n", "ab.go": "// +build ignore\n\npackage main\n",
+		"ac.go": "// Tools.\n\n//go:build tools\n\npackage tools\n", "ad.go": "//go:build mage\n\npackage main\n", "ae.go": "package documentation\n",
+	}
+	for name, body := range aside {
+		put(name, body)
+	}
 	dirs, err := inputs([]string{filepath.Join(dir, "a.sql")})
+	if len(dirs) != 1 || dirs[0].name != "db" {
+		t.Fatalf("its package: %+v", dirs)
+	}
+	for name := range aside {
+		os.Remove(filepath.Join(dir, name))
+	}
 	if err != nil || len(dirs) != 1 || len(dirs[0].files) != 2 {
 		t.Fatalf("a .sql file's package: %+v %v", dirs, err)
 	}
 	outs := map[string][]byte{"a.sql.go": src("a"), "b.sql.go": src("b"), "reylo.go": src("shared")}
 	put("reylo.go", "package db\n")
-	if err := foreign(dir, outs); err == nil || !strings.Contains(err.Error(), "reylo.go is not a file reylo generate wrote") {
+	if err := foreign(dir, outs); err == nil || !strings.Contains(err.Error(), "reylo.go is not a file reylo generate:go wrote") {
 		t.Fatalf("a reylo.go of the package's own: %v", err)
 	}
 	os.Remove(filepath.Join(dir, "reylo.go"))
 	if err := foreign(dir, outs); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := write(dir, outs); n != 3 || err != nil {
-		t.Fatalf("wrote %d %v", n, err)
+	if said := write(outs); said != "a.sql.go missing, b.sql.go missing, reylo.go missing" {
+		t.Fatalf("wrote %s", said)
 	}
+	// Git may check a file out with other line endings.
+	put("b.sql.go", strings.ReplaceAll(string(src("b")), "\n", "\r\n"))
+	if said := write(outs); said != "" {
+		t.Fatalf("wrote %s again", said)
+	}
+	// One an earlier version wrote, whose command had another name, is its own too.
+	put("a.sql.go", "// Code generated by reylo generate go-pgx from a.sql. DO NOT EDIT.\n\npackage db\n")
 	if err := foreign(dir, outs); err != nil {
 		t.Fatalf("its own files: %v", err)
 	}
 
 	os.Remove(filepath.Join(dir, "a.sql"))
-	if n, err := write(dir, map[string][]byte{"b.sql.go": src("b"), "reylo.go": src("shared")}); n != 1 || err != nil {
-		t.Fatalf("removed %d %v", n, err)
+	if said := write(map[string][]byte{"b.sql.go": src("b2"), "reylo.go": src("shared")}); said != "a.sql.go left over from a query that is gone, b.sql.go out of date" {
+		t.Fatalf("wrote %s", said)
 	}
 	has("b.sql", "b.sql.go", "db.go", "reylo.go")
 
-	os.Remove(filepath.Join(dir, "b.sql"))
+	// Renamed in its case alone, which some file systems see no difference in.
+	os.Rename(filepath.Join(dir, "b.sql"), filepath.Join(dir, "B.sql"))
+	if said := write(map[string][]byte{"B.sql.go": src("b2"), "reylo.go": src("shared")}); said != "b.sql.go left over from a query that is gone, B.sql.go missing" {
+		t.Fatalf("wrote %s", said)
+	}
+	has("B.sql", "B.sql.go", "db.go", "reylo.go")
+
+	os.Remove(filepath.Join(dir, "B.sql"))
 	if dirs, err := inputs([]string{dir}); err != nil || len(dirs) != 1 || len(dirs[0].files) != 0 {
 		t.Fatalf("a package whose statements are gone: %+v %v", dirs, err)
 	}
-	if n, err := write(dir, map[string][]byte{}); n != 2 || err != nil {
-		t.Fatalf("removed %d %v", n, err)
+	if said := write(nil); strings.Count(said, "left over") != 2 {
+		t.Fatalf("removed %s", said)
 	}
+	has("db.go")
+	put("a.sql.go", string(src("a")))
+	if dirs, err := inputs([]string{dir}); err != nil || len(dirs) != 1 {
+		t.Fatalf("a statement's code alone: %+v %v", dirs, err)
+	}
+	write(nil)
 	has("db.go")
 	if dirs, err := inputs([]string{dir}); err != nil || len(dirs) != 0 {
 		t.Fatalf("a directory with nothing of reylo's: %+v %v", dirs, err)

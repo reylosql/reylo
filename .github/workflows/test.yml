@@ -546,10 +546,15 @@ jobs:
   # none skipped. Every pull request runs it, since what the binary infers is what the code it writes reads.
   go:
     if: ${{ !github.event.repository.private }}
-    name: Generate and run Go
+    name: Generate and run Go (${{ matrix.part }})
     needs: binary
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Its generated code takes minutes to compile, so each part has a runner of its own (go/e2e/run.sh).
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [samples, postgres, clickhouse, others]
     services:
       postgres:
         image: pgvector/pgvector:pg18
@@ -597,11 +602,27 @@ jobs:
           --health-interval 3s
           --health-timeout 10s
           --health-retries 60
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.8
+        env:
+          CLICKHOUSE_PASSWORD: reylo
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 28123:8123
+          - 29000:9000
+        options: >-
+          --ulimit nofile=262144:262144
+          --health-cmd "clickhouse-client --password reylo --query 'select 1'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
     env:
       REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
       REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
       REYLO_TEST_MYSQL_9: mysql://root@127.0.0.1:23309
       REYLO_TEST_SQLSERVER: sqlserver://sa:Rx-${{ github.run_id }}-pw@127.0.0.1:14333/master?encrypt=true&trustServerCertificate=true
+      REYLO_TEST_CLICKHOUSE: http://default:reylo@127.0.0.1:28123
+      REYLO_TEST_CLICKHOUSE_NATIVE: 127.0.0.1:29000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -626,17 +647,19 @@ jobs:
       - name: Fetch the JSON Schema Test Suite
         run: .github/scripts/json-schema-suite.sh
       - name: Test the generator
+        if: matrix.part == 'samples'
         working-directory: go
         run: |
           test -z "$(gofmt -l .)" || { gofmt -l .; echo "::error::gofmt would change these files"; exit 1; }
           go vet ./...
           go test ./...
       - name: Run the generated code on every dialect
-        run: REYLO_GO_E2E_ALL=1 go/e2e/run.sh
+        run: REYLO_GO_E2E_ALL=1 go/e2e/run.sh ${{ matrix.part }}
       # The launcher's own path to the engine, with none named: the release of its version, downloaded and
       # checked against that release's SHA256SUMS. A version's checks run before its release is published,
       # so until it is, internal/engine's tests are what check the download.
       - name: Download the module's engine
+        if: matrix.part == 'samples'
         working-directory: go
         run: |
           version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' internal/engine/engine.go)

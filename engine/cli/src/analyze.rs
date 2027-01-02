@@ -61,8 +61,8 @@ enum Format {
     /// Its module for sqlx, as `reylo generate:rust-sqlx` writes it.
     Rust,
     /// Its descriptor and what the descriptor leaves out ([`casts`], [`lists`], [`bind_lengths`] and [`cast_types`]), a line each, for a generator of
-    /// Reylo's own that is no part of this program (`go/`, which runs the binary of its own version). The
-    /// help doesn't list it, and it changes with them.
+    /// Reylo's own that is no part of this program (`go/`, which runs the binary of its own version), read as the
+    /// built-in generators read one ([`for_a_generator`]). The help doesn't list it, and it changes with them.
     Generator,
 }
 
@@ -234,6 +234,10 @@ pub fn run(args: &[String]) -> i32 {
     }
     if sql.is_none() && paths.is_empty() {
         return usage("name a .sql file, a directory, - for standard input, or --sql");
+    }
+    if format == Format::Generator {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+        return runtime.block_on(for_a_generator(&paths, url));
     }
     let target = match Target::read("analyze", sql, &paths, url) {
         Ok(target) => target,
@@ -547,15 +551,15 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
         }
         // The analysis, for the formats that read more than the descriptor; none where the engine
         // could not analyze the statement.
-        let (casts, lists, bind_lengths, cast_types) = analysis.as_ref().filter(|_| format == Format::Generator).map(|analysis| (casts(analysis), lists(analysis), bind_lengths(analysis), cast_types(analysis))).unwrap_or_default();
         let analyzed = analysis.filter(|_| matches!(format, Format::TypeScript | Format::Rust)).and_then(|analysis| serde_json::to_value(&analysis).ok());
         flagged |= !descriptor.diagnostics.is_empty();
         reported.problems(input.file.as_deref(), &input.sql, problems::errors(&input.sql, &descriptor.diagnostics));
         // Two statements a person reads are a blank line apart; a pipe takes a line each.
         let gap = match format {
             Format::Json => shown && settings.terminal,
-            Format::Yaml | Format::Generator => false,
+            Format::Yaml => false,
             Format::TypeScript | Format::Rust => shown,
+            Format::Generator => unreachable!("printed by for_a_generator"),
         } || (together && reported.ends_in_problem());
         let file = input.file.as_deref().filter(|_| several);
         let header = file.map(|file| format!("// {file}\n")).unwrap_or_default();
@@ -582,7 +586,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
                 }
                 shown = true;
             }
-            Format::Generator => println!("{}", serde_json::json!({ "file": input.file, "descriptor": descriptor, "casts": casts, "lists": lists, "bind_lengths": bind_lengths, "cast_types": cast_types })),
+            Format::Generator => unreachable!("printed by for_a_generator"),
             Format::TypeScript => {
                 let printed = match &analyzed {
                     Some(analysis) => crate::typescript::printed(analysis, dialect, &project.config),
@@ -622,6 +626,52 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
         }
     }
     i32::from(flagged)
+}
+
+/// Prints each statement's line for a generator that is no part of this program ([`Format::Generator`]). A
+/// statement is read as the built-in generators read one ([`crate::generate::read`]): from `reylo/.cache/` where
+/// it holds the analysis, with `REYLO_OFFLINE` and `REYLO_REQUIRE_LIVE` meaning what they do there.
+async fn for_a_generator(paths: &[String], url: Option<String>) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let read = url.map(|url| crate::generate::named_url(&url, &cwd)).transpose().and_then(|url| Ok((url, files(paths, &cwd)?.0)));
+    let (url, inputs) = match read {
+        Ok(read) => read,
+        Err(message) => {
+            eprintln!("reylo generate:go: {message} (reylo generate:go --help)");
+            return 2;
+        }
+    };
+    let mut runner = crate::generate::Runner::new(cwd.clone(), url);
+    let mut reported = problems::Report::new(Stream::Stderr);
+    let (mut flagged, mut said) = (false, std::collections::HashSet::new());
+    for input in &inputs {
+        let (Some(file), Some(path)) = (&input.file, &input.path) else { return fail("a generator's statements are files") };
+        let one = crate::generate::read(&mut runner, |_| Ok(()), path, &cwd, |project, dialect, sql, analysis| {
+            let Some(analysis) = crate::kept::loaded(analysis) else { return Err(vec![format!("{file}: cannot read its analysis")]) };
+            let version = DialectVersion { name: dialect.name().to_string(), version: String::new() };
+            let mut descriptor = descriptor(&sql, &analysis, version, dialect, Some(project));
+            if let Some(rest) = descriptor.sql.strip_prefix('\u{feff}') {
+                // Blank space in the byte order mark's place, which no database reads, and each offset stays.
+                descriptor.sql = format!("   {rest}");
+            }
+            Ok((sql, serde_json::json!({ "file": file, "descriptor": descriptor, "casts": casts(&analysis), "lists": lists(&analysis), "bind_lengths": bind_lengths(&analysis), "cast_types": cast_types(&analysis) }), descriptor.diagnostics))
+        });
+        match one.await {
+            Ok((sql, line, diagnostics)) => {
+                flagged |= !diagnostics.is_empty();
+                reported.problems(Some(file), &sql, problems::errors(&sql, &diagnostics));
+                println!("{line}");
+            }
+            Err(errors) => {
+                flagged = true;
+                // What stops every statement alike, as a URL that isn't set, is said once.
+                for error in errors.iter().filter(|error| said.insert(error.strip_prefix(&format!("{file}: ")).unwrap_or(error).to_string())) {
+                    reported.line(&format!("{} {error}", Stream::Stderr.paint("bold red", "✗")));
+                }
+            }
+        }
+    }
+    if runner.unreachable { 2 } else { i32::from(flagged) }
 }
 
 /// Only adjacent inputs on the same session can share a window. A pass owns it, not the session:

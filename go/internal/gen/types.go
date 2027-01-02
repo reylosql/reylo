@@ -11,13 +11,14 @@ import (
 	"unicode"
 )
 
-// target is the Go database library a package's statements run on: pgx for Postgres, and the
-// standard library's database/sql for MySQL, SQLite and SQL Server.
+// target is the Go database library a package's statements run on: pgx for Postgres, clickhouse-go's own
+// interface for ClickHouse, and the standard library's database/sql for MySQL, SQLite and SQL Server.
 type target string
 
 const (
-	pgx    target = "go-pgx"
-	sqlLib target = "go-sql"
+	pgx    target = "pgx"
+	sqlLib target = "database/sql"
+	chLib  target = "clickhouse-go"
 )
 
 // pkg is what one package's files share: the target, the database enums declared once in reylo.go,
@@ -40,13 +41,16 @@ type pkg struct {
 // newPkg is a package with reylo.go's own names taken, every helper's among them, used or not.
 func newPkg(name string, t target) *pkg {
 	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, shapes: map[string]string{}, first: map[string]string{}, labels: map[string][]EnumValue{}, composites: map[string]*composite{}, imports: map[string]bool{}, names: map[string]string{}}
-	shared := []string{"DBTX", "reyloAtMostOne", "reyloEach"}
+	shared := []string{"DBTX", "reyloExactlyOne", "reyloAtMostOne", "reyloEach"}
 	if t == pgx {
 		shared = append(shared, "Queued", "ErrNotRun")
 	} else {
-		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows", "reyloEnded", "reyloPrepared")
+		if t == chLib {
+			shared = append(shared, "ErrNoRows", "reyloCHEntries", "errReyloCHKeys", "reyloCHText", "reyloCHEscapes", "reyloCHColumn", "reyloCHUUIDRaw", "reyloCHInverses", "reyloWith", "reyloQuery", "reyloExec", "clickhouse")
+		}
+		shared = append(shared, "ErrTooManyRows", "reyloCollect", "reyloCloseRows", "reyloEnded", "reyloPrepared")
 	}
-	shared = append(shared, "reyloParam", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloOctal", "reyloClockForm", "reyloJSONKey", "reyloKeyOf", "reyloIsNull", "reyloSpace", "reyloSkip", "errReyloNull")
+	shared = append(shared, "reyloParam", "reyloStamps", "reyloNumeric", "reyloStampForm", "reyloNumberForm", "reyloOnEarth", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloOctal", "reyloClockForm", "reyloJSONKey", "reyloKeyOf", "reyloIsNull", "reyloSpace", "reyloSkip", "errReyloNull")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
@@ -130,10 +134,13 @@ type enum struct {
 type file struct {
 	source  string // the .sql file's base name
 	imports map[string]bool
+	known   map[string]bool // every package a type of the statement names, whether or not the file does
 	decls   []string
 }
 
-func newFile(source string) *file { return &file{source: source, imports: map[string]bool{}} }
+func newFile(source string) *file {
+	return &file{source: source, imports: map[string]bool{}, known: map[string]bool{}}
+}
 
 // mapper writes the Go type of each slot of one statement.
 type mapper struct {
@@ -144,6 +151,8 @@ type mapper struct {
 	own       bool                // whether what is written is a row's member, whose type is the value's own (limits.go)
 	lists     []list              // the types of the values its parameters, columns and fields allow
 	casts     map[string][]string // the schemas the parameter being written is held to, its members' by name
+	reads     map[string]reading  // how each ClickHouse value is read, by where it stands
+	utc       bool                // whether the ClickHouse parameter being written names UTC in each time of its type
 }
 
 // list is the type of the values one name of a statement allows, before a number told it from
@@ -187,16 +196,22 @@ func (p place) element(each string) place {
 // left out (a key a document may lack), except a slice, raw JSON or a value of no known type, whose
 // nil is the null.
 func (m *mapper) slotType(s Slot, at place) (string, error) {
+	if m.pkg.target == chLib {
+		return m.clickhouseSlot(s, at)
+	}
 	t, err := m.goType(s.Type, at)
 	if err != nil {
 		return "", err
 	}
 	nullable := s.Nullable || s.Optional || s.Type != nil && (s.Type.Kind == "json" && admitsNull(s.Type.Schema) || s.Type.Kind == "json_encoded" && s.Type.Value.Nullable)
-	if nullable && !isSlice(t) && t != "json.RawMessage" && t != "any" {
+	if nullable && !isSlice(t) && !nilable[t] {
 		return "*" + t, nil
 	}
 	return t, nil
 }
+
+// nilable are the types but a slice whose nil is the null.
+var nilable = map[string]bool{"json.RawMessage": true, "any": true, "geom.T": true}
 
 // isSlice says whether a Go type is a slice, or pgx's map of an hstore, whose nil is the null.
 func isSlice(goType string) bool {
@@ -240,7 +255,19 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		return m.file.named(g), nil
 	}
 	if c := m.pkg.codec(t); c != "" {
+		if m.pkg.dialect == "sqlite" && isStamp(t) && c == "string" {
+			return "", fmt.Errorf("%s is declared %s, which SQLite's drivers parse: select its text as cast(%s as blob), or leave go.codecs.%s out of the project file", at.where, t.Label, at.name, t.Kind)
+		}
 		return m.file.named(c), nil
+	}
+	if (isVector(t) || isSparse(t)) && m.pkg.codecs.Vector != "" {
+		switch {
+		case isSparse(t):
+			return m.file.named(pgvector + ".SparseVector"), nil
+		case strings.HasSuffix(t.Label, "halfvec") || t.Element.Type.MantissaBits == 10:
+			return m.file.named(pgvector + ".HalfVector"), nil
+		}
+		return m.file.named(m.pkg.codecs.Vector), nil
 	}
 	if isVector(t) && (m.pkg.target == pgx || m.pkg.dialect == "mysql") {
 		return "[]float32", nil
@@ -385,14 +412,19 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		var kinds []string
 		cast := "signed"
 		for _, one := range t.Members {
-			if one.Kind == "decimal" {
+			name := one.Label
+			switch one.Kind {
+			case "decimal":
 				cast = "decimal(20, 2)"
+			case "datetime":
+				cast = "datetime(6)"
+			case "string":
+				name = "text"
 			}
 			if one.Unsigned {
-				kinds = append(kinds, one.Label+" unsigned")
-			} else {
-				kinds = append(kinds, one.Label)
+				name += " unsigned"
 			}
+			kinds = append(kinds, name)
 		}
 		return "", fmt.Errorf("%s is %s, by how MySQL runs the statement, and no Go type holds each: cast it to one, as cast(x as %s)", at.where, strings.Join(kinds, " or "), cast)
 	}
@@ -469,7 +501,7 @@ func (p *pkg) builtIn(t *Type) string {
 		return pgtypePath + "." + pgxTypes[pgxType(t)]
 	case t.Kind == "map" && strings.HasSuffix(t.Label, "hstore"):
 		return pgtypePath + ".Hstore"
-	case t.Kind == "integer" || t.Kind == "geometry" || t.Label == "void" || t.network() != "" || isVector(t) || p.money(t):
+	case t.Kind == "integer" || t.Kind == "geometry" || t.Label == "void" || t.network() != "" || isVector(t) || isSparse(t) && p.codecs.Vector != "" || p.money(t):
 		return ""
 	case postgresText(t) || t.Kind == "opaque" || t.Kind == "xml" || t.Kind == "string" && t.Label == "char":
 		// pgx reads a "char" of no value as a zero byte.
