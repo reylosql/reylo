@@ -1391,7 +1391,7 @@ func reyloJSONText(b []byte) ([]byte, error) {
 // reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
 // Text that is none, as NaN is, is the database's to judge.
 func reyloKeeps(text string, whole, scale int) error {
-	// Postgres reads 1_000 and 0x1F too, and SQL Server's money $1,000.
+	// Postgres reads 1_000 and 0x1F too, and $1,000 as money.
 	number, exponent := strings.Map(func(c rune) rune {
 		if c == '_' || c == ',' || unicode.Is(unicode.Sc, c) {
 			return -1
@@ -1531,18 +1531,14 @@ func reyloListOf[T any](list *[]T) []T {
 	return *list
 }
 
-var reyloMySQLDecimalForm = regexp.MustCompile("^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$")
-
-// reyloMySQLDecimal is a decimal's text as it is sent, or an error where it is none: MySQL would read the number that
-// other text begins with, 1,234.56 as 1.
+// reyloMySQLDecimal is a decimal's text as it is sent, or an error where it is none.
 func reyloMySQLDecimal(v *string) any {
 	if v == nil {
 		return nil
 	}
-	// Without the spaces around it, of which MySQL knows only some.
-	text := strings.TrimSpace(*v)
-	if !reyloMySQLDecimalForm.MatchString(text) {
-		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
+	text, err := reyloNumberText(*v)
+	if err != nil {
+		return reyloUnwritten{err}
 	}
 	return text
 }
@@ -1610,6 +1606,18 @@ func reyloNamed(parameter string, v any) any {
 func reyloIsNull(b []byte) bool { return len(b) == 0 || string(b) == "null" }
 
 var errReyloNull = errors.New("null read into a value inferred never to be null")
+
+var reyloNumberForm = regexp.MustCompile("^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$")
+
+// reyloNumberText is a number's text without the spaces around it, of which MySQL knows only some, or an error where it is
+// none. MySQL would read the number other text begins with, 1,234.56 as 1, and SQL Server the money 15 in 1,5, and 0 in none.
+func reyloNumberText(v string) (string, error) {
+	text := strings.TrimSpace(v)
+	if !reyloNumberForm.MatchString(text) {
+		return "", fmt.Errorf("%q is no number", v)
+	}
+	return text, nil
+}
 
 // reyloCoded is how MySQL writes bytes in a document, by their type there and in base64: base64:type15:AAE=.
 var reyloCoded = regexp.MustCompile("^base64:type[0-9]+:")
@@ -2122,14 +2130,14 @@ func reyloValueWithin(whole, scale int, v *string) any {
 	if v == nil {
 		return nil
 	}
-	if !strings.ContainsAny(*v, "0123456789") {
-		// SQL Server reads "" and "-" as the money 0.
-		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
+	text, err := reyloNumberText(*v)
+	if err == nil {
+		err = reyloKeeps(text, whole, scale)
 	}
-	if err := reyloKeeps(*v, whole, scale); err != nil {
+	if err != nil {
 		return reyloUnwritten{err}
 	}
-	return *v
+	return text
 }
 
 // reyloWriteObject writes a struct's fields and the keys of rest as one JSON object.

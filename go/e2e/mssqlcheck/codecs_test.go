@@ -222,14 +222,14 @@ func TestCastLimits(t *testing.T) {
 		}
 	}
 	q.Total = "1"
-	for _, price := range []string{"1.20646", "$1,000.55555"} {
+	for _, price := range []string{"1.20646", "1000.55555"} {
 		q.Price = price
 		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :price: it has 5 digits after the point, and its type keeps 4") {
 			t.Errorf("a money of %s: %v", price, err)
 		}
 	}
-	// SQL Server reads text with no number in it as the money 0.
-	for _, price := range []string{"", "-", " "} {
+	// SQL Server reads text with no number in it as the money 0, and passes over a comma wherever it is.
+	for _, price := range []string{"", "-", " ", "1,5", "$1,000"} {
 		q.Price = price
 		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :price: \""+price+"\" is no number") {
 			t.Errorf("a money of %q: %v", price, err)

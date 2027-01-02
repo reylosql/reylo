@@ -105,6 +105,11 @@ func TestPostGIS(t *testing.T) {
 					t.Errorf("%x: %v", spot, err)
 				}
 			}
+			// A latitude where the longitude goes, which PostGIS makes another point.
+			swapped := geom.NewPolygonFlat(geom.XY, []float64{48.85, 122.3, 48.86, 122.3, 48.86, 122.4, 48.85, 122.3}, []int{8}).SetSRID(4326)
+			if _, err := (giscodecs.InsertPlaceQuery{ID: 7, Spot: spot, Area: swapped}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "parameter :area: it goes from 48.85 122.3 to 48.86 122.4, and a geography's longitude") {
+				t.Errorf("a latitude of 122.3: %v", err)
+			}
 			// A nil pointer in the interface is a null too.
 			if _, err := (giscodecs.InsertPlaceQuery{ID: 9, Spot: spot, Area: (*geom.Polygon)(nil)}).Run(ctx, conn); err != nil {
 				t.Error(err)

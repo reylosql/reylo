@@ -700,7 +700,7 @@ func reyloJSONText(b []byte) ([]byte, error) {
 // reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
 // Text that is none, as NaN is, is the database's to judge.
 func reyloKeeps(text string, whole, scale int) error {
-	// Postgres reads 1_000 and 0x1F too, and SQL Server's money $1,000.
+	// Postgres reads 1_000 and 0x1F too, and $1,000 as money.
 	number, exponent := strings.Map(func(c rune) rune {
 		if c == '_' || c == ',' || unicode.Is(unicode.Sc, c) {
 			return -1
@@ -860,7 +860,7 @@ func reyloOrNull[T any](write func(T) (*string, error)) func(*T) (*string, error
 }
 
 // reyloPostgresYears is a date or a time as pgx takes it, or an error for a year past the last Postgres has, or before
-// its first, 4713 BC. pgx counts from the year 2000 in an integer, which another year overflows: it would send
+// its first, 4714 BC. pgx counts from the year 2000 in an integer, which another year overflows: it would send
 // Go's last time as one in 1 BC.
 func reyloPostgresYears(last int, v any) any {
 	var t time.Time
@@ -873,13 +873,25 @@ func reyloPostgresYears(last int, v any) any {
 		}
 	case pgtype.Date:
 		t = v.Time
+	case *pgtype.Date:
+		if v != nil {
+			t = v.Time
+		}
 	case pgtype.Timestamp:
 		t = v.Time
+	case *pgtype.Timestamp:
+		if v != nil {
+			t = v.Time
+		}
 	case pgtype.Timestamptz:
 		t = v.Time
+	case *pgtype.Timestamptz:
+		if v != nil {
+			t = v.Time
+		}
 	}
-	if year := t.UTC().Year(); year > last || year < -4712 {
-		return reyloUnwritten{fmt.Errorf("the year %d is not one of Postgres's, from 4713 BC to %d", year, last)}
+	if year := t.UTC().Year(); year > last || year < -4713 {
+		return reyloUnwritten{fmt.Errorf("the year %d is not one of Postgres's, from 4714 BC to %d", year, last)}
 	}
 	return v
 }

@@ -215,7 +215,7 @@ A value the type can't hold is an error that names its column: a `NaN` in a `dec
 - **A date or time that isn't real** is an error as a MySQL parameter, in any Go type: `2026-02-30`, `24:00:00`, `0000-00-00`, a `TIME` past `838:59:59`, or a `YEAR` that isn't 0 or from 1901 to 2155. MySQL would read one in a cast as NULL, or as the nearest it has. So is text that isn't UTF-8, and on Postgres a year past the last it has, 294276, or 5874897 for a `date`.
 - **A `halfvec`** is rounded to its 16-bit floats by pgvector, as a `[]float32` or a `HalfVector`.
 - **A `float64` decimal** is the number whose shortest text it is, so `0.1` is `0.1`. From 2^53 on it's a whole number, and must be that one.
-- **A `geom.T`** has the longitude first, then the latitude, on both databases. Give one the SRID its column has, with `SetSRID`. PostGIS and MySQL refuse another, and MySQL refuses one left out too.
+- **A `geom.T`** has the longitude first, then the latitude, on both databases. Give one the SRID its column has, with `SetSRID`. PostGIS and MySQL refuse another, and MySQL refuses one left out too. A `geography`'s longitude past 180 or latitude past 90 is an error, since PostGIS would move it.
 
 ### Inside JSON
 
@@ -272,7 +272,7 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 - A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
 - On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.
 - A `varchar` parameter on SQL Server takes the characters in the database's code page. Any other, such as `李` in a Latin1 database, is an error: keep such text in an `nvarchar` column. A search such as `name like '%' + :q + '%'` takes a `varchar` too, whatever the column, and `N'%' + :q + N'%'` an `nvarchar`.
-- For a `varchar` column whose collation has another code page than the database's, a `_UTF8` one among them, write `:name::nvarchar(40)`. SQL Server otherwise writes the nearest character that page has, or a `?`, and looks for that one.
+- For a `varchar` column whose collation has another code page than the database's, a `_UTF8` one among them, write `:name::nvarchar(40)`. SQL Server otherwise writes the nearest character that page has, or a `?`, and looks for that one. It also cuts text that takes more bytes in the column's page than the column holds, with no error. Generate on a database with production's collation, for the same reason.
 - The rows a write changed are go-mssqldb's count on SQL Server, which adds up the whole batch: a trigger's writes count too, and so does each `declare @name … = …`.
 
 ### Query comments

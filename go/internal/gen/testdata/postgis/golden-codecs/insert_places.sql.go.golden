@@ -32,7 +32,7 @@ func (r InsertPlacesPlace) reyloMembers() []reyloMember {
 		{name: "id", value: r.ID},
 		{name: "name", value: r.Name},
 		{name: "spot", value: reyloArg(r.Spot, reyloWriteGeom)},
-		{name: "area", value: reyloArg(r.Area, reyloWriteGeom), null: true},
+		{name: "area", value: reyloArg(r.Area, reyloWriteGeography), null: true},
 		{name: "stops", value: reyloNoNulls(slices.IndexFunc(r.Stops, func(v geom.T) bool { return reyloIsNil(v) }), reyloArg(reyloOrEmpty(r.Stops), reyloWriteJoined(":", reyloWriteGeom)))},
 	}
 }

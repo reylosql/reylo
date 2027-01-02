@@ -84,9 +84,9 @@ func TestRefused(t *testing.T) {
 				"insert_invoice.sql: parameter :ip: it is null, and the statement takes no null for it":               func(q *pgdb.InsertInvoiceQuery) { q.IP = netip.Prefix{} },
 				"insert_invoice.sql: parameter :parts: element 2: it is null, and the statement takes no null for it": func(q *pgdb.InsertInvoiceQuery) { q.Parts = []pgtype.Numeric{q.Total, {}} },
 				// Go's last time, which pgx would send as one in 1 BC, and the first year past each type's last.
-				"is not one of Postgres's, from 4713 BC to 294276":                                     func(q *pgdb.InsertInvoiceQuery) { q.SeenAt = time.Unix(1<<63-62135596801, 999999999) },
-				"parameter :sent_at: the year 294277 is not one of Postgres's, from 4713 BC to 294276": func(q *pgdb.InsertInvoiceQuery) { q.SentAt = time.Date(294277, 1, 1, 0, 0, 0, 0, time.UTC) },
-				"parameter :due: the year 5874898 is not one of Postgres's, from 4713 BC to 5874897":   func(q *pgdb.InsertInvoiceQuery) { q.Due = time.Date(5874898, 1, 1, 0, 0, 0, 0, time.UTC) },
+				"is not one of Postgres's, from 4714 BC to 294276":                                     func(q *pgdb.InsertInvoiceQuery) { q.SeenAt = time.Unix(1<<63-62135596801, 999999999) },
+				"parameter :sent_at: the year 294277 is not one of Postgres's, from 4714 BC to 294276": func(q *pgdb.InsertInvoiceQuery) { q.SentAt = time.Date(294277, 1, 1, 0, 0, 0, 0, time.UTC) },
+				"parameter :due: the year 5874898 is not one of Postgres's, from 4714 BC to 5874897":   func(q *pgdb.InsertInvoiceQuery) { q.Due = time.Date(5874898, 1, 1, 0, 0, 0, 0, time.UTC) },
 			} {
 				q := pgdb.InsertInvoiceQuery{ID: guuid.New(), Total: pgtype.Numeric{Int: big.NewInt(5), Valid: true}, Term: pgtype.Interval{Valid: true}, IP: netip.MustParsePrefix("10.1.2.3/8")}
 				change(&q)
@@ -108,10 +108,10 @@ func TestRefused(t *testing.T) {
 			if _, err := (pgdb.PatchUserQuery{Patch: pgdb.PatchUserPatch{Name: ptr("\xff")}}).Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
 				t.Errorf("ran with %v, want %s", err, want)
 			}
-			if r, err := (pgdb.TablesNamedQuery{Name: "invoices", Kind: "r"}).Run(ctx, conn); err != nil || len(r) != 1 {
+			if r, err := (pgdb.TablesNamedQuery{Name: "invoices", Kind: "r", Kinds: []string{"r"}}).Run(ctx, conn); err != nil || len(r) != 1 {
 				t.Errorf("read %+v %v", r, err)
 			}
-			for want, q := range map[string]pgdb.TablesNamedQuery{"parameter :name: it has 64 bytes": {Name: strings.Repeat("n", 64), Kind: "r"}, "parameter :kind: it has 2 bytes": {Name: "invoices", Kind: "rv"}} {
+			for want, q := range map[string]pgdb.TablesNamedQuery{"parameter :name: it has 64 bytes": {Name: strings.Repeat("n", 64), Kind: "r"}, "parameter :kind: it has 2 bytes": {Name: "invoices", Kind: "rv"}, "parameter :kinds: element 2: it has 4 bytes": {Name: "invoices", Kind: "r", Kinds: []string{"r", "view"}}} {
 				if _, err := q.Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("ran with %v, want %s", err, want)
 				}
@@ -120,6 +120,7 @@ func TestRefused(t *testing.T) {
 			for want, change := range map[string]func(q *pgcodecs.InsertInvoiceQuery){
 				"parameter :ip: fe80::1%eth0 has a zone, which Postgres doesn't keep": func(*pgcodecs.InsertInvoiceQuery) {},
 				"parameter :seen_at: the year 600000 is not one of Postgres's":        func(q *pgcodecs.InsertInvoiceQuery) { q.SeenAt.Time = time.Date(600000, 1, 1, 0, 0, 0, 0, time.UTC) },
+				"parameter :seen_at: the year -4714 is not one of Postgres's":         func(q *pgcodecs.InsertInvoiceQuery) { q.SeenAt.Time = time.Date(-4714, 1, 1, 0, 0, 0, 0, time.UTC) },
 				"parameter :due: 2026-02-30 is no civil.Date":                         func(q *pgcodecs.InsertInvoiceQuery) { q.Due.Day = 30 },
 			} {
 				q := coded

@@ -35,7 +35,7 @@ func (m *mapper) wired(t *Type) bool {
 	// pgx leaves out, or of JSON. And one that pgx can't write where it asks the server for no types, as a
 	// connection through PgBouncer has it do: of a Go type it doesn't know, or of time.Time for a date or a time
 	// with no zone, which it takes for an instant there and moves to UTC. And of any time, whose year pgx may overflow.
-	return strings.Contains(t.Label, ".") || strings.Contains(e.Label, ".") || e.Label == "timetz" || e.Kind == "json" || e.Kind == "json_encoded" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || isStamp(e) && m.pkg.codec(e) == "time.Time" || m.wired(e)
+	return strings.Contains(t.Label, ".") || strings.Contains(e.Label, ".") || e.Label == "timetz" || e.Kind == "json" || e.Kind == "json_encoded" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || isStamp(e) || m.wired(e)
 }
 
 // civil says whether t is a date or a time read as one of package civil's: a time finer than the database's,
@@ -276,7 +276,7 @@ func (m *mapper) readAs(t *Type, typ, at string) string {
 // writeAs is the writer of a value of t from typ as the text Postgres reads, nil for a null.
 func (m *mapper) writeAs(t *Type, typ string) string {
 	return m.wire(t, typ, "", "reyloTextOf", map[string]string{
-		"null": "reyloOrNull", "exact": "reyloWriteExact", "pgvector": "reyloWritePgvector", "geom": "reyloWriteGeom", "geometry": "reyloWriteGeometry", "joined": "reyloWriteJoined", "array": "reyloWriteArray", "hstore": "reyloWriteHstore", "vector": "reyloWriteVector", "json": "reyloWriteJSON", "interval": "reyloWriteInterval", "civil": "reyloWriteCivil", "addr": "reyloWriteAddr", "money": "reyloWriteMoney", "range": "reyloWriteRange", "multirange": "reyloWriteMultirange", "list": "reyloWriteList",
+		"null": "reyloOrNull", "exact": "reyloWriteExact", "pgvector": "reyloWritePgvector", "geom": "reyloWriteGeom", "geography": "reyloWriteGeography", "geometry": "reyloWriteGeometry", "joined": "reyloWriteJoined", "array": "reyloWriteArray", "hstore": "reyloWriteHstore", "vector": "reyloWriteVector", "json": "reyloWriteJSON", "interval": "reyloWriteInterval", "civil": "reyloWriteCivil", "addr": "reyloWriteAddr", "money": "reyloWriteMoney", "range": "reyloWriteRange", "multirange": "reyloWriteMultirange", "list": "reyloWriteList",
 	})
 }
 
@@ -309,6 +309,9 @@ func (m *mapper) unlimited(t *Type, typ, at, known string, kinds map[string]stri
 		kind = "geometry"
 		if base == "geom.T" {
 			kind = "geom"
+			if unqualified(t.Label) == "geography" && kinds["geography"] != "" {
+				kind = "geography"
+			}
 		}
 	case m.via(t) != "" && known == "reyloAs":
 		kind = "via"

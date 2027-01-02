@@ -108,7 +108,8 @@ func TestLongDecimals(t *testing.T) {
 	for exact, want := range map[string]string{
 		"0." + zero + "1":        "it has 50 digits, and SQL Server's decimals hold 38",
 		"-1" + zero:              "it has 50 digits, and SQL Server's decimals hold 38",
-		"$1,000.005":             "it has 3 digits after the point, and its type keeps 2",
+		"$1,000.005":             "\"$1,000.005\" is no number",
+		"1000.0005e1":            "it has 3 digits after the point, and its type keeps 2",
 		zero + "." + zero:        "",
 		strings.Repeat("9", 38):  "",
 		"0.0" + zero[:36] + "1":  "",

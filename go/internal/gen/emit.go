@@ -726,9 +726,11 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	if list, ok := strings.CutPrefix(goType, "*"); ok && t.Kind == "json" && !admitsNull(t.Schema) {
 		field = m.filled(list, field)
 	}
-	if m.pkg.target == pgx && (m.oneByte(t) || t.Label == "name") {
-		// Postgres keeps the first byte of one, and the first 63 of the other.
-		return use("reyloArg", field+", "+m.kept(t, m.writeAs(t, goType)))
+	if m.pkg.target == pgx && m.catalog(t) {
+		m.own = true
+		write := m.writeAs(t, goType)
+		m.own = false
+		return use("reyloArg", field+", "+write)
 	}
 	if m.wired(t) {
 		m.pkg.uses["reyloArg"] = true

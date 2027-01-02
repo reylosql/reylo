@@ -376,15 +376,21 @@ func TestPackageFiles(t *testing.T) {
 	put("b.sql", "select 2")
 	put("db.go", "package db\n")
 
-	// Neither is the package's, and either comes before its own file.
-	put("aa.go", "//go:build ignore\n\npackage main\n")
-	put("ab.go", "// Tools.\n\n//go:build tools\n\npackage tools\n")
+	// None of these is the package's, and each comes before its own file.
+	aside := map[string]string{
+		"_gen.go": "package main\n", ".gen.go": "package main\n", "a_plan9.go": "package plan\n", "aa.go": "//go:build ignore\n\npackage main\n", "ab.go": "// +build ignore\n\npackage main\n",
+		"ac.go": "// Tools.\n\n//go:build tools\n\npackage tools\n", "ad.go": "//go:build mage\n\npackage main\n", "ae.go": "package documentation\n",
+	}
+	for name, body := range aside {
+		put(name, body)
+	}
 	dirs, err := inputs([]string{filepath.Join(dir, "a.sql")})
 	if len(dirs) != 1 || dirs[0].name != "db" {
 		t.Fatalf("its package: %+v", dirs)
 	}
-	os.Remove(filepath.Join(dir, "aa.go"))
-	os.Remove(filepath.Join(dir, "ab.go"))
+	for name := range aside {
+		os.Remove(filepath.Join(dir, name))
+	}
 	if err != nil || len(dirs) != 1 || len(dirs[0].files) != 2 {
 		t.Fatalf("a .sql file's package: %+v %v", dirs, err)
 	}

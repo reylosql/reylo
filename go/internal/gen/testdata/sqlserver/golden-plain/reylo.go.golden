@@ -214,15 +214,14 @@ func reyloDecimal(parameter, typ string, whole, scale int, v *string) reyloParam
 	if v == nil {
 		return reyloParam{typ, nil}
 	}
-	text := strings.TrimSpace(*v)
-	if !strings.ContainsAny(text, "0123456789") {
-		// SQL Server reads "" and "-" as the money 0.
-		return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{fmt.Errorf("%q is no number", *v)})}
+	text, err := reyloNumberText(*v)
+	if err != nil {
+		return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{err})}
 	}
 	before, after, _ := strings.Cut(strings.TrimLeft(text, "+-"), ".")
 	before, after = strings.TrimLeft(before, "0"), strings.TrimRight(after, "0")
 	if strings.Trim(before+after, "0123456789") != "" {
-		// Text such as $1,000, which SQL Server reads itself: it refuses too large a one, and rounds too fine a one.
+		// One with an exponent, which SQL Server reads itself: it refuses too large a one, and rounds too fine a one.
 		if err := reyloKeeps(text, 38, scale); err != nil {
 			return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{err})}
 		}
@@ -456,7 +455,7 @@ func reyloJSONText(b []byte) ([]byte, error) {
 // reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
 // Text that is none, as NaN is, is the database's to judge.
 func reyloKeeps(text string, whole, scale int) error {
-	// Postgres reads 1_000 and 0x1F too, and SQL Server's money $1,000.
+	// Postgres reads 1_000 and 0x1F too, and $1,000 as money.
 	number, exponent := strings.Map(func(c rune) rune {
 		if c == '_' || c == ',' || unicode.Is(unicode.Sc, c) {
 			return -1
@@ -566,6 +565,18 @@ func reyloNamed(parameter string, v any) any {
 func reyloIsNull(b []byte) bool { return len(b) == 0 || string(b) == "null" }
 
 var errReyloNull = errors.New("null read into a value inferred never to be null")
+
+var reyloNumberForm = regexp.MustCompile("^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$")
+
+// reyloNumberText is a number's text without the spaces around it, of which MySQL knows only some, or an error where it is
+// none. MySQL would read the number other text begins with, 1,234.56 as 1, and SQL Server the money 15 in 1,5, and 0 in none.
+func reyloNumberText(v string) (string, error) {
+	text := strings.TrimSpace(v)
+	if !reyloNumberForm.MatchString(text) {
+		return "", fmt.Errorf("%q is no number", v)
+	}
+	return text, nil
+}
 
 // reyloOfText reads a value in a document as parse does what a driver gives for its column.
 func reyloOfText[T any](parse func(any) (T, error)) func(*T, []byte) error {
@@ -836,12 +847,12 @@ func reyloValueWithin(whole, scale int, v *string) any {
 	if v == nil {
 		return nil
 	}
-	if !strings.ContainsAny(*v, "0123456789") {
-		// SQL Server reads "" and "-" as the money 0.
-		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
+	text, err := reyloNumberText(*v)
+	if err == nil {
+		err = reyloKeeps(text, whole, scale)
 	}
-	if err := reyloKeeps(*v, whole, scale); err != nil {
+	if err != nil {
 		return reyloUnwritten{err}
 	}
-	return *v
+	return text
 }

@@ -289,7 +289,7 @@ func reyloWallClockArg[T time.Time | *time.Time](v T) any {
 }
 `},
 	"reyloPostgresYears": {imports: []string{"fmt", "time", pgtypePath}, needs: []string{"reyloUnwritten"}, src: `// reyloPostgresYears is a date or a time as pgx takes it, or an error for a year past the last Postgres has, or before
-// its first, 4713 BC. pgx counts from the year 2000 in an integer, which another year overflows: it would send
+// its first, 4714 BC. pgx counts from the year 2000 in an integer, which another year overflows: it would send
 // Go's last time as one in 1 BC.
 func reyloPostgresYears(last int, v any) any {
 	var t time.Time
@@ -302,13 +302,25 @@ func reyloPostgresYears(last int, v any) any {
 		}
 	case pgtype.Date:
 		t = v.Time
+	case *pgtype.Date:
+		if v != nil {
+			t = v.Time
+		}
 	case pgtype.Timestamp:
 		t = v.Time
+	case *pgtype.Timestamp:
+		if v != nil {
+			t = v.Time
+		}
 	case pgtype.Timestamptz:
 		t = v.Time
+	case *pgtype.Timestamptz:
+		if v != nil {
+			t = v.Time
+		}
 	}
-	if year := t.UTC().Year(); year > last || year < -4712 {
-		return reyloUnwritten{fmt.Errorf("the year %d is not one of Postgres's, from 4713 BC to %d", year, last)}
+	if year := t.UTC().Year(); year > last || year < -4713 {
+		return reyloUnwritten{fmt.Errorf("the year %d is not one of Postgres's, from 4714 BC to %d", year, last)}
 	}
 	return v
 }
@@ -568,24 +580,35 @@ func reyloParseRaw(src any) (json.RawMessage, error) {
 	return json.RawMessage(s), err
 }
 `},
-	"reyloRawArg": {imports: []string{"encoding/json", "errors", "unicode/utf8"}, needs: []string{"reyloUnwritten"}, src: `// reyloRawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
+	"reyloIsJSON": {imports: []string{"encoding/json", "errors", "unicode/utf8"}, src: `// reyloIsJSON is why a document isn't JSON, which SQL Server and SQLite may keep as it is.
+func reyloIsJSON(v json.RawMessage) error {
+	if !utf8.Valid(v) {
+		return errors.New("it isn't valid UTF-8")
+	}
+	if !json.Valid(v) {
+		return errors.New("it isn't JSON")
+	}
+	return nil
+}
+`},
+	"reyloRawArg": {imports: []string{"encoding/json"}, needs: []string{"reyloIsJSON", "reyloUnwritten"}, src: `// reyloRawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
 func reyloRawArg(v json.RawMessage) any {
 	if v == nil {
 		return "null"
 	}
-	if !utf8.Valid(v) {
-		return reyloUnwritten{errors.New("it isn't valid UTF-8")}
+	if err := reyloIsJSON(v); err != nil {
+		return reyloUnwritten{err}
 	}
 	return string(v)
 }
 `},
-	"reyloRawOrNull": {imports: []string{"encoding/json", "errors", "unicode/utf8"}, needs: []string{"reyloUnwritten"}, src: `// reyloRawOrNull binds a JSON document as its text, or SQL NULL for nil.
+	"reyloRawOrNull": {imports: []string{"encoding/json"}, needs: []string{"reyloIsJSON", "reyloUnwritten"}, src: `// reyloRawOrNull binds a JSON document as its text, or SQL NULL for nil.
 func reyloRawOrNull(v json.RawMessage) any {
 	if v == nil {
 		return nil
 	}
-	if !utf8.Valid(v) {
-		return reyloUnwritten{errors.New("it isn't valid UTF-8")}
+	if err := reyloIsJSON(v); err != nil {
+		return reyloUnwritten{err}
 	}
 	return string(v)
 }
@@ -2033,6 +2056,17 @@ func reyloReadGeom(format int16, src []byte, dst *geom.T) error {
 	return err
 }
 `},
+	"reyloWriteGeography": {imports: []string{"fmt", goGeom}, needs: []string{"reyloWriteGeom"}, src: `// reyloWriteGeography writes one of go-geom's geometries as a geography, or an error for a longitude or a latitude there
+// isn't, which PostGIS makes another, with a notice alone.
+func reyloWriteGeography(v geom.T) (*string, error) {
+	if !reyloIsNil(v) {
+		if b := v.Bounds(); !b.IsEmpty() && (b.Min(0) < -180 || b.Max(0) > 180 || b.Min(1) < -90 || b.Max(1) > 90) {
+			return nil, fmt.Errorf("it goes from %v %v to %v %v, and a geography's longitude from -180 to 180, and its latitude from -90 to 90", b.Min(0), b.Min(1), b.Max(0), b.Max(1))
+		}
+	}
+	return reyloWriteGeom(v)
+}
+`},
 	"reyloWriteGeom": {imports: []string{"encoding/binary", "fmt", goGeom, goGeom + "/encoding/ewkb"}, needs: []string{"reyloWriteGeometry", "reyloIsNil"}, src: `// reyloWriteGeom writes one of go-geom's geometries, or a null for nil.
 func reyloWriteGeom(v geom.T) (*string, error) {
 	if reyloIsNil(v) {
@@ -2776,7 +2810,7 @@ func reyloFactor(parameter string, v *string) reyloParam {
 	return reyloDecimal(parameter, fmt.Sprintf("decimal(%d, %d)", min(whole+1+scale, 38), scale), whole, scale, v)
 }
 `},
-	"reyloDecimal": {imports: []string{"fmt", "strings"}, needs: []string{"reyloNVarChar", "reyloKeeps", "reyloNamed"}, src: `// reyloDecimal declares a decimal as the type the statement gives it, which holds whole digits before the
+	"reyloDecimal": {imports: []string{"fmt", "strings"}, needs: []string{"reyloNVarChar", "reyloKeeps", "reyloNumberText", "reyloNamed"}, src: `// reyloDecimal declares a decimal as the type the statement gives it, which holds whole digits before the
 // point and scale after it. For one that type would round or refuse, it is widened to hold the value, so
 // that it is compared as the number it is, with a digit to spare, which round() may carry into. One of more
 // digits than any decimal holds is an error that names the parameter.
@@ -2784,15 +2818,14 @@ func reyloDecimal(parameter, typ string, whole, scale int, v *string) reyloParam
 	if v == nil {
 		return reyloParam{typ, nil}
 	}
-	text := strings.TrimSpace(*v)
-	if !strings.ContainsAny(text, "0123456789") {
-		// SQL Server reads "" and "-" as the money 0.
-		return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{fmt.Errorf("%q is no number", *v)})}
+	text, err := reyloNumberText(*v)
+	if err != nil {
+		return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{err})}
 	}
 	before, after, _ := strings.Cut(strings.TrimLeft(text, "+-"), ".")
 	before, after = strings.TrimLeft(before, "0"), strings.TrimRight(after, "0")
 	if strings.Trim(before+after, "0123456789") != "" {
-		// Text such as $1,000, which SQL Server reads itself: it refuses too large a one, and rounds too fine a one.
+		// One with an exponent, which SQL Server reads itself: it refuses too large a one, and rounds too fine a one.
 		if err := reyloKeeps(text, 38, scale); err != nil {
 			return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{err})}
 		}
@@ -2934,7 +2967,7 @@ func reyloDateTime(typ string, v any) reyloParam {
 	"reyloKeeps": {imports: []string{"fmt", "math/big", "strconv", "strings", "unicode"}, src: `// reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
 // Text that is none, as NaN is, is the database's to judge.
 func reyloKeeps(text string, whole, scale int) error {
-	// Postgres reads 1_000 and 0x1F too, and SQL Server's money $1,000.
+	// Postgres reads 1_000 and 0x1F too, and $1,000 as money.
 	number, exponent := strings.Map(func(c rune) rune {
 		if c == '_' || c == ',' || unicode.Is(unicode.Sc, c) {
 			return -1
@@ -3144,33 +3177,41 @@ func reyloCut[T any](digits int, write func(T) (*string, error)) func(T) (*strin
 	}
 }
 `},
-	"reyloValueWithin": {imports: []string{"fmt", "strings"}, needs: []string{"reyloKeeps", "reyloUnwritten"}, src: `// reyloValueWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
+	"reyloValueWithin": {needs: []string{"reyloKeeps", "reyloNumberText", "reyloUnwritten"}, src: `// reyloValueWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
 func reyloValueWithin(whole, scale int, v *string) any {
 	if v == nil {
 		return nil
 	}
-	if !strings.ContainsAny(*v, "0123456789") {
-		// SQL Server reads "" and "-" as the money 0.
-		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
+	text, err := reyloNumberText(*v)
+	if err == nil {
+		err = reyloKeeps(text, whole, scale)
 	}
-	if err := reyloKeeps(*v, whole, scale); err != nil {
+	if err != nil {
 		return reyloUnwritten{err}
 	}
-	return *v
+	return text
 }
 `},
-	"reyloMySQLDecimal": {imports: []string{"fmt", "regexp", "strings"}, needs: []string{"reyloUnwritten"}, src: `var reyloMySQLDecimalForm = regexp.MustCompile("^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$")
+	"reyloNumberText": {imports: []string{"fmt", "regexp", "strings"}, src: `var reyloNumberForm = regexp.MustCompile("^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$")
 
-// reyloMySQLDecimal is a decimal's text as it is sent, or an error where it is none: MySQL would read the number that
-// other text begins with, 1,234.56 as 1.
+// reyloNumberText is a number's text without the spaces around it, of which MySQL knows only some, or an error where it is
+// none. MySQL would read the number other text begins with, 1,234.56 as 1, and SQL Server the money 15 in 1,5, and 0 in none.
+func reyloNumberText(v string) (string, error) {
+	text := strings.TrimSpace(v)
+	if !reyloNumberForm.MatchString(text) {
+		return "", fmt.Errorf("%q is no number", v)
+	}
+	return text, nil
+}
+`},
+	"reyloMySQLDecimal": {needs: []string{"reyloNumberText", "reyloUnwritten"}, src: `// reyloMySQLDecimal is a decimal's text as it is sent, or an error where it is none.
 func reyloMySQLDecimal(v *string) any {
 	if v == nil {
 		return nil
 	}
-	// Without the spaces around it, of which MySQL knows only some.
-	text := strings.TrimSpace(*v)
-	if !reyloMySQLDecimalForm.MatchString(text) {
-		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
+	text, err := reyloNumberText(*v)
+	if err != nil {
+		return reyloUnwritten{err}
 	}
 	return text
 }

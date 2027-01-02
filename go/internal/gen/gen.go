@@ -10,9 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go/ast"
 	"go/build"
-	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"io"
@@ -464,36 +462,32 @@ func packageOf(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// The first that a build here takes, or, where there is none, that one for another system may.
+	other := ""
 	for _, e := range entries {
 		n := e.Name()
-		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") || generated(filepath.Join(path, n)) {
+		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") || strings.HasPrefix(n, "_") || strings.HasPrefix(n, ".") || generated(filepath.Join(path, n)) {
 			continue
 		}
-		f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(path, n), nil, parser.PackageClauseOnly|parser.ParseComments)
-		if err == nil && !aside(f) {
+		f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(path, n), nil, parser.PackageClauseOnly)
+		if err != nil || f.Name.Name == "documentation" {
+			continue
+		}
+		if built, err := build.Default.MatchFile(path, n); err == nil && built {
 			return f.Name.Name, nil
 		}
+		if other == "" && f.Name.Name != "main" {
+			other = f.Name.Name
+		}
+	}
+	if other != "" {
+		return other, nil
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
 	return packageName(filepath.Base(abs)), nil
-}
-
-// aside says whether a file is never built with its directory's package: a script that go run takes, or a list of
-// tools, whose build constraint asks for a tag no build sets.
-func aside(f *ast.File) bool {
-	for _, group := range f.Comments {
-		for _, c := range group.List {
-			if c.Pos() > f.Package || !constraint.IsGoBuild(c.Text) {
-				continue
-			}
-			of, err := constraint.Parse(c.Text)
-			return err == nil && of.Eval(func(string) bool { return true }) && !of.Eval(func(tag string) bool { return tag != "ignore" && tag != "tools" })
-		}
-	}
-	return false
 }
 
 // ours says whether path is a file this generator writes, by its name, in any case, and its first line.

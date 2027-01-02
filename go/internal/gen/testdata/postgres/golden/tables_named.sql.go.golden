@@ -10,12 +10,13 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const tablesNamedSQL = `select c.relname as name from pg_class c where c.relname = $1 and c.relkind = $2`
+const tablesNamedSQL = `select c.relname as name from pg_class c where c.relname = $1 and c.relkind = $2 and c.relkind = any($3)`
 
 // TablesNamedQuery is the statement in tables_named.sql, with its parameters.
 type TablesNamedQuery struct {
-	Name string
-	Kind string
+	Name  string
+	Kind  string
+	Kinds []string
 }
 
 // TablesNamedRow is one row of TablesNamedQuery.
@@ -25,7 +26,7 @@ type TablesNamedRow struct {
 
 // Run runs the statement and returns every row.
 func (q TablesNamedQuery) Run(ctx context.Context, db DBTX) ([]TablesNamedRow, error) {
-	rows, err := db.Query(ctx, tablesNamedSQL, reyloNamed("tables_named.sql: parameter :name", reyloArg(q.Name, reyloHeldTo(63, false, "bytes", reyloTextOf[string]("text")))), reyloNamed("tables_named.sql: parameter :kind", reyloArg(q.Kind, reyloOneByte(reyloTextOf[string]("text")))))
+	rows, err := db.Query(ctx, tablesNamedSQL, reyloNamed("tables_named.sql: parameter :name", reyloArg(q.Name, reyloHeldTo(63, false, "bytes", reyloTextOf[string]("text")))), reyloNamed("tables_named.sql: parameter :kind", reyloArg(q.Kind, reyloOneByte(reyloTextOf[string]("text")))), reyloNamed("tables_named.sql: parameter :kinds", reyloArg(reyloOrEmpty(q.Kinds), reyloWriteList(reyloOneByte(reyloTextOf[string]("text"))))))
 	if err != nil {
 		return nil, err
 	}
@@ -34,14 +35,14 @@ func (q TablesNamedQuery) Run(ctx context.Context, db DBTX) ([]TablesNamedRow, e
 
 // All runs the statement and yields its rows as they arrive.
 func (q TablesNamedQuery) All(ctx context.Context, db DBTX) iter.Seq2[TablesNamedRow, error] {
-	return reyloEach(ctx, db, tablesNamedSQL, []any{reyloNamed("tables_named.sql: parameter :name", reyloArg(q.Name, reyloHeldTo(63, false, "bytes", reyloTextOf[string]("text")))), reyloNamed("tables_named.sql: parameter :kind", reyloArg(q.Kind, reyloOneByte(reyloTextOf[string]("text"))))}, scanTablesNamedRow)
+	return reyloEach(ctx, db, tablesNamedSQL, []any{reyloNamed("tables_named.sql: parameter :name", reyloArg(q.Name, reyloHeldTo(63, false, "bytes", reyloTextOf[string]("text")))), reyloNamed("tables_named.sql: parameter :kind", reyloArg(q.Kind, reyloOneByte(reyloTextOf[string]("text")))), reyloNamed("tables_named.sql: parameter :kinds", reyloArg(reyloOrEmpty(q.Kinds), reyloWriteList(reyloOneByte(reyloTextOf[string]("text")))))}, scanTablesNamedRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q TablesNamedQuery) Queue(b *pgx.Batch) *Queued[[]TablesNamedRow] {
 	r := new(Queued[[]TablesNamedRow])
-	b.Queue(tablesNamedSQL, reyloNamed("tables_named.sql: parameter :name", reyloArg(q.Name, reyloHeldTo(63, false, "bytes", reyloTextOf[string]("text")))), reyloNamed("tables_named.sql: parameter :kind", reyloArg(q.Kind, reyloOneByte(reyloTextOf[string]("text"))))).Query(func(rows pgx.Rows) error {
+	b.Queue(tablesNamedSQL, reyloNamed("tables_named.sql: parameter :name", reyloArg(q.Name, reyloHeldTo(63, false, "bytes", reyloTextOf[string]("text")))), reyloNamed("tables_named.sql: parameter :kind", reyloArg(q.Kind, reyloOneByte(reyloTextOf[string]("text")))), reyloNamed("tables_named.sql: parameter :kinds", reyloArg(reyloOrEmpty(q.Kinds), reyloWriteList(reyloOneByte(reyloTextOf[string]("text")))))).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectRows(rows, scanTablesNamedRow)
 		r.done = true
 		return r.err
