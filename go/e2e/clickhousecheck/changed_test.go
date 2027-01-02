@@ -2,6 +2,7 @@ package clickhousecheck
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/reylosql/reylo/go/e2e/clickhousedb"
+	"github.com/reylosql/reylo/go/e2e/clickhouseplain"
 	"github.com/reylosql/reylo/go/e2e/dsn"
 )
 
@@ -48,7 +50,7 @@ func TestChanged(t *testing.T) {
 }
 
 // TestStar reads a select * from a table whose columns are in another order, among more of every kind, and refuses one
-// whose column keeps another precision, which the driver alone reads as another time.
+// whose column keeps a finer precision, which the driver alone reads as another time. A coarser one it reads as it is.
 func TestStar(t *testing.T) {
 	for _, proto := range []string{"native", "http"} {
 		t.Run(proto, func(t *testing.T) {
@@ -80,7 +82,7 @@ func TestStar(t *testing.T) {
 				t.Errorf("%+v %v", r, err)
 			}
 			for want, change := range map[string]string{
-				`get_order.sql: column "placed_at" is DateTime64(3, 'UTC'), not the DateTime64(6)`: "modify column placed_at DateTime64(3, 'UTC')",
+				`get_order.sql: column "placed_at" is DateTime64(9, 'UTC'), not the DateTime64(6)`: "modify column placed_at DateTime64(9, 'UTC')",
 				`get_order.sql: the statement returned no column "spot"`:                           "rename column spot to place",
 			} {
 				run("alter table " + database + ".orders " + change)
@@ -89,7 +91,38 @@ func TestStar(t *testing.T) {
 				}
 				run(map[bool]string{true: "alter table " + database + ".orders modify column placed_at DateTime64(6, 'UTC')", false: "alter table " + database + ".orders rename column place to spot"}[strings.HasPrefix(change, "modify")])
 			}
+			run("alter table " + database + ".orders modify column placed_at DateTime64(3, 'UTC')")
+			if r, err := (clickhousedb.GetOrderQuery{ID: 1}).Run(ctx, db); err != nil || !r.PlacedAt.Equal(time.Date(2026, 2, 3, 4, 5, 6, 123000000, time.UTC)) {
+				t.Errorf("a coarser time: %+v %v", r, err)
+			}
 			run("drop database " + database)
+		})
+	}
+}
+
+// TestFolded reads a statement whose columns come back as a narrower type where a parameter's value settles an if, as a
+// guard against a division by 0 does: a 0 as a UInt8, a null and an empty list as ones of no type.
+func TestFolded(t *testing.T) {
+	for _, proto := range []string{"native", "http"} {
+		t.Run(proto, func(t *testing.T) {
+			ctx, db := context.Background(), open(t, proto, nil)
+			for n, want := range map[uint64]string{0: "0 0 <nil> 0 [] 0", 2: "2000 50 1.5 1.5 [a b] -5"} {
+				r, err := clickhousedb.ShareOfQuery{N: n}.Run(ctx, db)
+				if err != nil {
+					t.Errorf("%d: %v", n, err)
+					continue
+				}
+				price := "<nil>"
+				if r.Price != nil {
+					price = r.Price.String()
+				}
+				if got := fmt.Sprint(r.Scaled, r.Share, " ", price, " ", r.Total, r.Tags, r.Large); got != want {
+					t.Errorf("%d: read %s, not %s", n, got, want)
+				}
+				if r, err := (clickhouseplain.ShareOfQuery{N: n}).Run(ctx, db); err != nil || (r.Price == nil) != (n == 0) || r.Total != map[bool]float64{true: 0, false: 1.5}[n == 0] {
+					t.Errorf("%d, as plain types: %+v %v", n, r, err)
+				}
+			}
 		})
 	}
 }

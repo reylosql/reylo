@@ -529,6 +529,7 @@ type reyloCHRows struct {
 	cancel  context.CancelFunc
 	ended   bool
 	places  []int         // the place of each column read, or nil where each is in its own
+	wider   []bool        // whether each is read as another type, which its own holds
 	block   reflect.Value // the driver's own field, which alone says what a row came in
 	checked uintptr
 	err     error
@@ -579,9 +580,21 @@ func (r *reyloCHRows) Scan(dest ...any) error {
 		all[i] = reflect.New(t.ScanType()).Interface()
 	}
 	for i, at := range r.places {
-		all[at] = dest[i]
+		if !r.wider[i] {
+			all[at] = dest[i]
+		}
 	}
-	return r.Rows.Scan(all...)
+	if err := r.Rows.Scan(all...); err != nil {
+		return err
+	}
+	for i, at := range r.places {
+		if r.wider[i] {
+			if err := reyloCHWiden(reflect.ValueOf(dest[i]).Elem(), reflect.ValueOf(all[at]).Elem()); err != nil {
+				return fmt.Errorf("column %q: %w", r.Columns()[at], err)
+			}
+		}
+	}
+	return nil
 }
 
 // columns holds a result's columns to those this code was generated for. clickhouse-go converts a number inside
@@ -592,16 +605,19 @@ func (r *reyloCHRows) columns(want []reyloCHColumn) error {
 		// A result of no rows, over HTTP.
 		return nil
 	}
-	places, inPlace := make([]int, len(want)), len(names) == len(want)
+	places, wider, inPlace := make([]int, len(want)), make([]bool, len(want)), len(names) == len(want)
 	for i, c := range want {
 		at := slices.Index(names, c.name)
 		if at < 0 {
 			return fmt.Errorf("the statement returned no column %q, which it did when this code was generated: generate it again", c.name)
 		}
-		if got := reyloCHShape(types[at].DatabaseTypeName()); got != c.shape && "Nullable("+got+")" != c.shape {
+		got := reyloCHShape(types[at].DatabaseTypeName())
+		if !reyloCHKeeps(c.shape, got) {
 			return fmt.Errorf("column %q is %s, not the %s it was when this code was generated: generate it again", c.name, types[at].DatabaseTypeName(), c.shape)
 		}
-		places[i], inPlace = at, inPlace && at == i
+		// clickhouse-go reads a type into a pointer for its Nullable, and no other type's.
+		wider[i] = got != c.shape && "Nullable("+got+")" != c.shape
+		places[i], inPlace = at, inPlace && at == i && !wider[i]
 	}
 	for i, name := range names {
 		// A name that two of a join's tables have is the first's, and the other's is its table's too: orders.id beside id.
@@ -610,99 +626,12 @@ func (r *reyloCHRows) columns(want []reyloCHColumn) error {
 		}
 	}
 	if !inPlace {
-		r.places = places
+		r.places, r.wider = places, wider
 	}
 	if own := reflect.ValueOf(r.Rows); own.Kind() == reflect.Pointer && own.Elem().Kind() == reflect.Struct {
 		r.block = own.Elem().FieldByName("block")
 	}
 	return nil
-}
-`},
-	"reyloCHShape": {imports: []string{"regexp", "slices", "strconv", "strings"}, src: `var reyloCHToken = regexp.MustCompile("\x60(?:[^\x60\\\\]|\\\\.)*\x60|'(?:[^'\\\\]|\\\\.)*'|[A-Za-z_0-9.]+|[(),=-]")
-
-// reyloCHShape is a type's text without what its Go type doesn't turn on: an enum's labels, a decimal's digits, a time's
-// zone, and LowCardinality.
-func reyloCHShape(name string) string {
-	tokens, at := reyloCHToken.FindAllString(name, -1), 0
-	next := func() string {
-		if at < len(tokens) {
-			at++
-			return tokens[at-1]
-		}
-		return ""
-	}
-	peek := func(n int) string {
-		if at+n < len(tokens) {
-			return tokens[at+n]
-		}
-		return ""
-	}
-	var read func() string
-	read = func() string {
-		outer := next()
-		if peek(0) != "(" {
-			return outer
-		}
-		next()
-		if outer == "SimpleAggregateFunction" {
-			// What it holds is of the type that follows the function's name, and its parameters.
-			for depth := 0; depth > 0 || peek(0) != ","; {
-				switch next() {
-				case "(":
-					depth++
-				case ")":
-					depth--
-				case "":
-					return outer
-				}
-			}
-			next()
-			inner := read()
-			next()
-			return inner
-		}
-		switch outer {
-		case "DateTime64":
-			outer += "(" + peek(0) + ")"
-		case "Array", "Map", "Nullable", "LowCardinality", "Tuple", "Nested", "Variant":
-			var parts []string
-			for {
-				field := ""
-				if after := peek(1); after != "(" && after != ")" && after != "," && after != "" {
-					if field = next(); field[0] == '\x60' {
-						field = strings.NewReplacer("\\\x60", "\x60", "\\\\", "\\").Replace(field[1 : len(field)-1])
-					}
-					field = strconv.Quote(field) + " "
-				}
-				parts = append(parts, field+read())
-				if next() != "," {
-					break
-				}
-			}
-			if outer == "Tuple" && len(parts) > 0 && parts[0][0] == '"' {
-				// A struct's fields are filled by name, in any order.
-				slices.Sort(parts)
-			}
-			switch inner := strings.Join(parts, ", "); outer {
-			case "LowCardinality":
-				return inner
-			case "Nested":
-				return "Array(Tuple(" + inner + "))"
-			default:
-				return outer + "(" + inner + ")"
-			}
-		}
-		for depth := 1; depth > 0; {
-			switch next() {
-			case "(":
-				depth++
-			case ")", "":
-				depth--
-			}
-		}
-		return outer
-	}
-	return read()
 }
 `},
 }

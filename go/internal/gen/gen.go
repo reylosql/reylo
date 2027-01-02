@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -168,8 +169,12 @@ func Main(args []string, stdout, stderr io.Writer) int {
 			refuse(fmt.Errorf("%s is %s", filepath.ToSlash(c.path), c.why))
 		}
 		lead, run := "To write what the queries need now:", "go tool "+cmd
-		for _, a := range args {
-			if a != "--check" {
+		for i, a := range args {
+			switch {
+			case a == "--check" || i > 0 && args[i-1] == "--url":
+			case strings.HasPrefix(a, "--url"):
+				run += " --url " + shownURL(url)
+			default:
 				run += " " + shellWord(a)
 			}
 		}
@@ -194,6 +199,17 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "%s %s in %s\n", paint(stdout, "32", "✓"), did, in)
 	return 0
+}
+
+// shownURL is a database's URL as a shell takes it, or a name in its place where it holds a password, which a build's
+// log would keep.
+func shownURL(given string) string {
+	if u, err := neturl.Parse(given); err != nil || strings.Contains(strings.ToLower(u.RawQuery), "password") {
+		return "<url>"
+	} else if _, held := u.User.Password(); held {
+		return "<url>"
+	}
+	return shellWord(given)
 }
 
 // shellWord is an argument as a shell takes it.

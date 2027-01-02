@@ -145,6 +145,8 @@ func TestRealTimes(t *testing.T) {
 				_, err = mysqlcodecs.CastLimitsQuery{At: civil.DateTime{Date: day}, Bare: civil.DateTime{Date: civil.Date{Year: 2026, Month: 2, Day: 3}}}.Run(ctx, db)
 				is(day.String(), err)
 			}
+			_, err = mysqlcodecs.InsertInvoicesQuery{Invoices: []mysqlcodecs.InsertInvoicesInvoice{{ID: 91, Due: civil.Date{Year: 2026, Month: 2, Day: 30}}}}.Run(ctx, db)
+			is("a member", err)
 			for _, year := range []int{-1, 10000} {
 				_, err := mysqldb.UsersBornQuery{Born: time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)}.Run(ctx, db)
 				is("a year", err)

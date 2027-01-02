@@ -290,6 +290,18 @@ func TestEnumTypeNames(t *testing.T) {
 	}
 }
 
+// TestShownURL leaves a password out of what a build's log keeps.
+func TestShownURL(t *testing.T) {
+	for given, want := range map[string]string{
+		"sqlite:./app.db": "sqlite:./app.db", "postgres://u@h/db?sslmode=require&x=1": "'postgres://u@h/db?sslmode=require&x=1'",
+		"postgres://u:secret@h/db": "<url>", "mysql://h/db?user=u&password=secret": "<url>", "postgres://u:se%cret@h/db": "<url>",
+	} {
+		if got := shownURL(given); got != want {
+			t.Errorf("%s is shown as %s, not %s", given, got, want)
+		}
+	}
+}
+
 // TestDrivers writes each database's statements for its own driver, and refuses a database that has none.
 func TestDrivers(t *testing.T) {
 	for dialect, want := range map[string]string{

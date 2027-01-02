@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"iter"
@@ -502,6 +503,7 @@ type reyloCHRows struct {
 	cancel  context.CancelFunc
 	ended   bool
 	places  []int         // the place of each column read, or nil where each is in its own
+	wider   []bool        // whether each is read as another type, which its own holds
 	block   reflect.Value // the driver's own field, which alone says what a row came in
 	checked uintptr
 	err     error
@@ -552,9 +554,21 @@ func (r *reyloCHRows) Scan(dest ...any) error {
 		all[i] = reflect.New(t.ScanType()).Interface()
 	}
 	for i, at := range r.places {
-		all[at] = dest[i]
+		if !r.wider[i] {
+			all[at] = dest[i]
+		}
 	}
-	return r.Rows.Scan(all...)
+	if err := r.Rows.Scan(all...); err != nil {
+		return err
+	}
+	for i, at := range r.places {
+		if r.wider[i] {
+			if err := reyloCHWiden(reflect.ValueOf(dest[i]).Elem(), reflect.ValueOf(all[at]).Elem()); err != nil {
+				return fmt.Errorf("column %q: %w", r.Columns()[at], err)
+			}
+		}
+	}
+	return nil
 }
 
 // columns holds a result's columns to those this code was generated for. clickhouse-go converts a number inside
@@ -565,16 +579,19 @@ func (r *reyloCHRows) columns(want []reyloCHColumn) error {
 		// A result of no rows, over HTTP.
 		return nil
 	}
-	places, inPlace := make([]int, len(want)), len(names) == len(want)
+	places, wider, inPlace := make([]int, len(want)), make([]bool, len(want)), len(names) == len(want)
 	for i, c := range want {
 		at := slices.Index(names, c.name)
 		if at < 0 {
 			return fmt.Errorf("the statement returned no column %q, which it did when this code was generated: generate it again", c.name)
 		}
-		if got := reyloCHShape(types[at].DatabaseTypeName()); got != c.shape && "Nullable("+got+")" != c.shape {
+		got := reyloCHShape(types[at].DatabaseTypeName())
+		if !reyloCHKeeps(c.shape, got) {
 			return fmt.Errorf("column %q is %s, not the %s it was when this code was generated: generate it again", c.name, types[at].DatabaseTypeName(), c.shape)
 		}
-		places[i], inPlace = at, inPlace && at == i
+		// clickhouse-go reads a type into a pointer for its Nullable, and no other type's.
+		wider[i] = got != c.shape && "Nullable("+got+")" != c.shape
+		places[i], inPlace = at, inPlace && at == i && !wider[i]
 	}
 	for i, name := range names {
 		// A name that two of a join's tables have is the first's, and the other's is its table's too: orders.id beside id.
@@ -583,7 +600,7 @@ func (r *reyloCHRows) columns(want []reyloCHColumn) error {
 		}
 	}
 	if !inPlace {
-		r.places = places
+		r.places, r.wider = places, wider
 	}
 	if own := reflect.ValueOf(r.Rows); own.Kind() == reflect.Pointer && own.Elem().Kind() == reflect.Struct {
 		r.block = own.Elem().FieldByName("block")
@@ -635,6 +652,8 @@ func reyloCHShape(name string) string {
 			return inner
 		}
 		switch outer {
+		case "Decimal32", "Decimal64", "Decimal128", "Decimal256":
+			outer = "Decimal"
 		case "DateTime64":
 			outer += "(" + peek(0) + ")"
 		case "Array", "Map", "Nullable", "LowCardinality", "Tuple", "Nested", "Variant":
@@ -676,6 +695,128 @@ func reyloCHShape(name string) string {
 		return outer
 	}
 	return read()
+}
+
+// reyloCHFloats are the bits of a whole number each float holds.
+var reyloCHFloats = map[string]int{"BFloat16": 8, "Float32": 24, "Float64": 53}
+
+// reyloCHKeeps says whether a column of the shape want holds every value of the shape got. ClickHouse folds a value it
+// knows as a statement runs, so an if that a parameter settles comes back as its branch's type, and a 0 there as a UInt8.
+// The relation is engine/clickhouse/src/types.rs's, kept.
+func reyloCHKeeps(want, got string) bool {
+	if got == want || got == "Nothing" {
+		return true
+	}
+	inside := func(shape, outer string) (string, bool) {
+		inner, ok := strings.CutPrefix(shape, outer+"(")
+		return strings.TrimSuffix(inner, ")"), ok
+	}
+	if into, ok := inside(want, "Nullable"); ok {
+		if inner, ok := inside(got, "Nullable"); ok {
+			got = inner
+		}
+		return reyloCHKeeps(into, got)
+	}
+	if into, ok := inside(want, "Array"); ok {
+		inner, ok := inside(got, "Array")
+		return ok && reyloCHKeeps(into, inner)
+	}
+	if digits, ok := inside(want, "DateTime64"); ok {
+		held, finer := inside(got, "DateTime64")
+		return got == "DateTime" || finer && held < digits && digits < "9"
+	}
+	whole := func(shape string) (int, bool) {
+		digits, unsigned := strings.CutPrefix(shape, "UInt")
+		if !unsigned {
+			digits, _ = strings.CutPrefix(shape, "Int")
+		}
+		bits, err := strconv.Atoi(digits)
+		if err != nil {
+			return 0, false
+		}
+		return bits, unsigned
+	}
+	bits, unsigned := whole(got)
+	into, intoUnsigned := whole(want)
+	switch float := reyloCHFloats[want]; {
+	case want == "Date32":
+		return got == "Date"
+	case want == "Enum16":
+		return got == "Enum8"
+	case got == "Bool":
+		return into > 0
+	case bits == 0:
+		return reyloCHFloats[got] > 0 && reyloCHFloats[got] < float
+	case into > 0 && unsigned == intoUnsigned:
+		return bits <= into
+	case into > 0:
+		return unsigned && bits < into
+	case float > 0 && unsigned:
+		return bits <= float
+	case float > 0:
+		return bits-1 <= float
+	}
+	return want == "Decimal"
+}
+
+// reyloCHWiden puts a value that clickhouse-go read as one type in dst, which it reads a type that keeps it into.
+func reyloCHWiden(dst, src reflect.Value) error {
+	if src.Type() == dst.Type() {
+		dst.Set(src)
+		return nil
+	}
+	if src.Kind() == reflect.Pointer {
+		if !src.IsNil() {
+			return reyloCHWiden(dst, src.Elem())
+		}
+		if dst.Kind() != reflect.Pointer {
+			return errors.New("it is null, and the statement's own is never null")
+		}
+		dst.SetZero()
+		return nil
+	}
+	if src.Kind() == reflect.Bool {
+		n := uint8(0)
+		if src.Bool() {
+			n = 1
+		}
+		src = reflect.ValueOf(n)
+	}
+	text := ""
+	if n, ok := src.Interface().(big.Int); ok {
+		text = n.String()
+	} else if src.CanInt() || src.CanUint() {
+		text = fmt.Sprint(src.Interface())
+	}
+	if n, ok := new(big.Int).SetString(text, 10); ok && dst.Type() == reflect.TypeOf(n) {
+		dst.Set(reflect.ValueOf(n))
+		return nil
+	}
+	switch {
+	case dst.Kind() == reflect.Pointer:
+		v := reflect.New(dst.Type().Elem())
+		dst.Set(v)
+		return reyloCHWiden(v.Elem(), src)
+	case dst.Kind() == reflect.Slice && src.Kind() == reflect.Slice:
+		list := reflect.MakeSlice(dst.Type(), src.Len(), src.Len())
+		dst.Set(list)
+		for i := range src.Len() {
+			if err := reyloCHWiden(list.Index(i), src.Index(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case dst.CanInt() || dst.CanUint() || dst.CanFloat():
+		if src.CanInt() || src.CanUint() || src.CanFloat() {
+			dst.Set(src.Convert(dst.Type()))
+			return nil
+		}
+	case text != "":
+		if decimal, ok := dst.Addr().Interface().(sql.Scanner); ok {
+			return decimal.Scan(text)
+		}
+	}
+	return fmt.Errorf("can't read %s as %s", src.Type(), dst.Type())
 }
 
 // reyloCHSpan writes a geometry that is a list of others.

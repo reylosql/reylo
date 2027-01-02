@@ -1009,6 +1009,9 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 		return use("reyloDecimalText")
 	case base == "time.Time":
 		return use("reyloDayText")
+	case base == "civil.Date":
+		pointer()
+		return use("reyloCivilDateArg")
 	case base == "civil.DateTime":
 		pointer()
 		return cut("reyloCivilTimeArg")
