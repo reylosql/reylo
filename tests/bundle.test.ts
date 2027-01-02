@@ -198,10 +198,11 @@ test("an app that imports a query's text, a database's error names or a clause f
   for (const [name, list] of [["postgresErrors", "src/error-codes-postgres.ts"], ["mysqlErrors", "src/error-codes-mysql.ts"], ["clickhouseErrors", "src/error-codes-clickhouse.ts"]] as const) {
     assert.deepEqual(await only(`import { ${name} } from "reylo";\nexport const names = ${name};`), [list, "src/errors.ts"], name);
   }
+  assert.deepEqual(await only(`export { definePlugin } from "reylo";`), ["src/plugin.ts", "src/version-range.ts", "src/version.ts"]);
   for (const specifier of ["reylo", "reylo/clauses"]) {
     const files = await only(`export { count, limit, offset, orderBy, sql, where } from "${specifier}";`);
     assert.ok(files.includes("src/clauses-core.ts"), specifier);
-    assert.deepEqual(files.filter((path) => /^src\/(?:migrate|drivers|adapter|error-codes|errors|build-time|stream|watch|resolve)/.test(path)), [], specifier);
+    assert.deepEqual(files.filter((path) => /^src\/(?:migrate|drivers|adapter|error-codes|errors|build-time|stream|watch|resolve|plugin)/.test(path)), [], specifier);
   }
 });
 
