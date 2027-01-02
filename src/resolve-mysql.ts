@@ -3,7 +3,7 @@
 import { DATE, DATETIME, GEOMETRY, JSON_TYPE, LONGLONG } from "./drivers-mysql.ts";
 import type { Inputs, QueryDefinition } from "./definition.ts";
 import { bareName, isMysqlBits, isMysqlSet, membersOf } from "./engine-type.ts";
-import { bitWriter, readBigInteger, readBytes, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, readWrittenBit, readWrittenBytes, readWrittenTime, readWrittenTimestamp, setWriter, writeAny, writeDocument, writeDecimal, writeInteger, writeTime, writeValue, writeVector } from "./mysql-values.ts";
+import { bitWriter, readBigInteger, readBytes, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, readWrittenBit, readWrittenBytes, readWrittenTime, readWrittenTimestamp, setWriter, writeAny, writeDecimal, writeDocument, writeInteger, writeLabel, writeText, writeTime, writeValue, writeVector } from "./mysql-values.ts";
 import { readExactJson, type WrittenRead } from "./pieces.ts";
 import { resolved, wrapped } from "./resolve.ts";
 import type { Read, Statement, Write } from "./statement.ts";
@@ -25,6 +25,8 @@ function writerOf({ type, kind }: Inputs[string]): Write {
   if (type.kind === "array" && bareName(type) === "vector") return writeVector;
   const bits = membersOf(type).find(isMysqlBits);
   if (bits) return bitWriter((bits.kind === "array" && bits.size?.exact) || 64, kind !== "bytes");
+  // A TIME is text to JavaScript, and its type's to MySQL.
+  if (type.kind === "duration") return writeTime;
   switch (kind) {
     case "int":
     case "int8":
@@ -35,10 +37,14 @@ function writerOf({ type, kind }: Inputs[string]): Write {
       return writeWallClock;
     case "bytes":
       return writeBytes;
+    case "text":
+      return writeText;
+    case "enum":
+      return writeLabel;
     case "unknown":
       return writeAny;
   }
-  return type.kind === "decimal" ? writeDecimal : type.kind === "duration" ? writeTime : writeValue;
+  return type.kind === "decimal" ? writeDecimal : writeValue;
 }
 
 /** The statement `q` defines. */

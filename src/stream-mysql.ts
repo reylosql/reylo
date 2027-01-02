@@ -3,9 +3,9 @@
 import { named, statementOf } from "./adapter.ts";
 import { either } from "./cancel.ts";
 import type { AbortSignal, AnyClient, Marks } from "./definition.ts";
-import { castMysql2, mysql2 as driver, MYSQL2, mysql2Rows, refusesPrepares } from "./drivers-mysql.ts";
+import { asPrepared, castMysql2, mysql2 as driver, MYSQL2, mysql2Rows, refusesPrepares, WRITTEN } from "./drivers-mysql.ts";
 import type { Typed } from "./mysql-literals.ts";
-import { castDouble, castText, outside, PLAIN, textWith, unformatted, WRITTEN } from "./mysql-text.ts";
+import { castDouble, castText, outside, PLAIN, textWith, unformatted } from "./mysql-text.ts";
 import { cuttable, type Lend } from "./scope.ts";
 import { encode, sent, type Statement } from "./statement.ts";
 import { streams } from "./stream.ts";
@@ -59,7 +59,7 @@ async function* rows(lend: Lend, end: () => Promise<unknown>, server: { texts: b
       if (texts) unformatted(on);
       if (texts && !options) outside(text, marks ?? []);
       const how = { sql: text, ...options, ...(rowsAsArray && { rowsAsArray }) };
-      const command = texts ? core["query"]({ ...how, typeCast: cast, ...PLAIN, sql: await textWith(on, text, sqlMode, { values, marks, ...typed }), [WRITTEN]: { sql: text, values } }) : plain ? core["query"](how) : core["execute"](how, values);
+      const command = texts ? core["query"]({ ...how, typeCast: cast, ...PLAIN, sql: await textWith(on, text, sqlMode, { values, marks, ...typed }), [WRITTEN]: { sql: text, values } }) : plain ? core["query"](how) : core["execute"](asPrepared(how, values), values);
       // Told of a stop after the rows have ended, it has nobody else to tell.
       command.on("error", () => {});
       stream = command.stream().on("fields", (f: unknown) => (fields ??= f));

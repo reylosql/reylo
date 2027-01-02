@@ -75,29 +75,29 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "d1": [22100, 9600],
   "drizzle": [16900, 7700],
   "durable-objects": [19500, 8600],
-  "knex": [35600, 14600],
+  "knex": [36200, 14900],
   "kybersql": [22600, 9700],
   "libsql": [22900, 9900],
-  "mariadb": [20800, 9100],
+  "mariadb": [21400, 9400],
   "mariadb-hyperdrive": [23400, 10300],
   // With what reads the type beside a clause's value.
   "mssql": [35300, 14600],
-  "mysql2": [21100, 9400],
+  "mysql2": [21400, 9500],
   "mysql2-hyperdrive": [23700, 10400],
-  "neon": [16600, 7400],
+  "neon": [16700, 7400],
   "node-sqlite": [19700, 8700],
-  "pg": [22000, 9500],
+  "pg": [22100, 9500],
   "pg-promise": [17000, 7700],
   "pglite": [16900, 7700],
   "planetscale": [20900, 9200],
   "postgres": [21900, 9500],
   "slonik": [18600, 8300],
   "sql.js": [18300, 8100],
-  "sqlite": [21900, 9500],
+  "sqlite": [22000, 9500],
   "sqlite-wasm": [18500, 8100],
-  "sqlite3": [22000, 9500],
-  "turso": [24100, 10300],
-  "watch": [6800, 3400],
+  "sqlite3": [22100, 9500],
+  "turso": [24200, 10300],
+  "watch": [6900, 3400],
 };
 
 test("each adapter's bundle of one query is within its budget", async () => {
@@ -114,7 +114,7 @@ test("each adapter's bundle of one query is within its budget", async () => {
 });
 
 /** What each of Reylo's own drivers adds to the client it is made on, which the bundle leaves out. */
-const OWN: Record<string, readonly [minified: number, gzipped: number]> = { postgres: [45400, 18600], mysql: [56200, 22900], sqlite: [33800, 14100] };
+const OWN: Record<string, readonly [minified: number, gzipped: number]> = { postgres: [45400, 18600], mysql: [56900, 23200], sqlite: [33800, 14100] };
 test("what each of Reylo's own drivers adds to its client is within its budget", async () => {
   for (const [name, [minified, gzipped]] of Object.entries(OWN)) {
     const code = `import { sql } from "reylo/${name}";\nimport getUser from "get_user.sql";\nexport const go = () => sql.run(getUser, { id: 1 });`;

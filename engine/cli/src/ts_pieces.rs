@@ -367,16 +367,16 @@ fn mysql_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> String {
         return if k == "bytes" { p.call("mysqlBitWriter", &[width]) } else { p.call("mysqlBitWriter", &[width, "true".into()]) };
     }
     match k {
+        // A TIME is text to JavaScript, and its type's to MySQL.
+        _ if kind(t) == "duration" => p.name("mysqlWriteTime"),
         // MySQL reads the text 0 as the YEAR 2000, and the number 0 as 0000.
         "int" | "int8" if bare_name(t) != "year" => p.name("mysqlWriteInteger"),
         "date" | "timestamp" => p.name("writeWallClock"),
         "bytes" => p.name("writeBytes"),
+        "text" => p.name("mysqlWriteText"),
+        "enum" => p.name("mysqlWriteLabel"),
         "unknown" => p.name("mysqlWriteAny"),
-        _ => p.name(match kind(t) {
-            "decimal" => "mysqlWriteDecimal",
-            "duration" => "mysqlWriteTime",
-            _ => "mysqlWriteValue",
-        }),
+        _ => p.name(if kind(t) == "decimal" { "mysqlWriteDecimal" } else { "mysqlWriteValue" }),
     }
 }
 

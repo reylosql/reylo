@@ -54,6 +54,8 @@ export {
   writeDecimal as mysqlWriteDecimal,
   writeDocument as mysqlWriteDocument,
   writeInteger as mysqlWriteInteger,
+  writeLabel as mysqlWriteLabel,
+  writeText as mysqlWriteText,
   writeTime as mysqlWriteTime,
   writeValue as mysqlWriteValue,
   writeVector as mysqlWriteVector,

@@ -66,6 +66,8 @@
     "mysqlWriteDecimal",
     "mysqlWriteDocument",
     "mysqlWriteInteger",
+    "mysqlWriteLabel",
+    "mysqlWriteText",
     "mysqlWriteTime",
     "mysqlWriteValue",
     "mysqlWriteVector",
