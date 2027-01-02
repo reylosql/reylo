@@ -13,7 +13,7 @@
 
 use crate::finite::Held;
 use crate::fit::{fit_json, Limit};
-use crate::json::entries;
+use crate::json::{entries, shallow};
 use crate::nested::even_json;
 #[cfg(feature = "_sqlx")]
 use crate::sqlx;
@@ -259,7 +259,9 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, form: &Form, mem
                     let Some((_, form)) = fields.iter().find(|(member, _)| member == key) else {
                         return Err(format!("row {} has {key:?}, which the column list doesn't name", i + 1));
                     };
-                    form.hold(value).map_err(|why| format!("the member {key} {why}"))?;
+                    if !matches!(form, Form::Any) {
+                        shallow(value.get()).and_then(|_| form.hold(value)).map_err(|why| format!("the member {key} {why}"))?;
+                    }
                 }
             }
             for (member, rule) in members {
@@ -293,12 +295,12 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, form: &Form, mem
                         }
                     }
                     Rule::Text { limit, write } => {
-                        if let Some(value) = written_texts(value.unwrap_or("null"), *limit, *write).map_err(|why| format!("the member {member} {why}"))? {
+                        if let Some(value) = shallow(value.unwrap_or("null")).and_then(|value| written_texts(value, *limit, *write)).map_err(|why| format!("the member {member} {why}"))? {
                             changed.push((i, member, RawValue::from_string(value).map_err(json)?));
                         }
                     }
                     Rule::Fits(limit) => {
-                        if let Cow::Owned(value) = fit_json(value.unwrap_or("null"), *limit).map_err(|why| format!("the member {member} {why}"))? {
+                        if let Cow::Owned(value) = shallow(value.unwrap_or("null")).and_then(|value| fit_json(value, *limit)).map_err(|why| format!("the member {member} {why}"))? {
                             changed.push((i, member, RawValue::from_string(value).map_err(json)?));
                         }
                     }
@@ -1576,6 +1578,22 @@ mod tests {
         assert_eq!(sent(serde_json::json!([row("1.505", "00:00")])).unwrap_err(), "the parameter orders: the member price keeps 2 digits after the point, so 1.505 would be rounded");
         let one = held_rows("order", false, &Form::Any, &rules, &row("1", "23:59:59.9996")).0;
         assert_eq!(one.unwrap(), r#"{"at":"23:59:59.999","price":"1"}"#);
+    }
+
+    /// A level of JSON is a call of each check, so that one nested deep enough would overflow the stack.
+    #[test]
+    fn a_crates_own_value_is_checked_to_a_depth() {
+        let nested = |levels: usize| RawValue::from_string(format!("{{\"v\":{}\"]\\\"[\"{}}}", "[".repeat(levels), "]".repeat(levels))).unwrap();
+        let sent = |form: &Form, rules: &[(&str, Rule)], levels| held_rows("r", false, form, rules, &nested(levels)).0;
+        let fits = || Rule::Fits(Limit::Length { most: 9, bytes: false });
+        let text = || Rule::Text { limit: None, write: |text, _| Ok(text.to_owned()) };
+        for (form, rule) in [(Form::Any, Some(fits())), (Form::Any, Some(text())), (Form::Fields(&[("v", Form::Array(&Form::Any))]), None)] {
+            let rules: Vec<_> = rule.into_iter().map(|rule| ("v", rule)).collect();
+            assert!(sent(&form, &rules, 100).is_ok());
+            assert_eq!(sent(&form, &rules, 100_000).unwrap_err(), "the parameter r: the member v nests more than 127 levels");
+        }
+        // A member with nothing to check goes as it is.
+        assert!(sent(&Form::Fields(&[("v", Form::Any)]), &[], 500).is_ok());
     }
 
     /// A member read as a `String` is written from one in a row of the crate's own too, as the generated row's is.
