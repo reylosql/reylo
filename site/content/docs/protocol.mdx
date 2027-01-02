@@ -26,13 +26,14 @@ export interface Analysis {
 }
 ```
 
-In TypeScript, import the type from `reylo`:
+In TypeScript, `definePlugin()` reads it for you:
 
 ```ts
-import { json } from "node:stream/consumers";
-import type { Analysis } from "reylo";
+import { definePlugin } from "reylo";
 
-const { schema, queries } = (await json(process.stdin)) as Analysis;
+definePlugin(({ schema, queries }) => {
+  console.log(`${schema.tables.length} tables, ${queries.length} queries`);
+});
 ```
 
 When `scoped` is `true`, `queries` holds only the queries that matched. A generator leaves its output for the others in place.
