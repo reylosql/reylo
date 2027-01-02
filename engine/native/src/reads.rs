@@ -30,7 +30,8 @@ pub fn postgres(plan: &Value, analysis: &Analysis, placeholders: &HashMap<String
     }
     let mut computed = HashSet::new();
     subquery_results(root, &mut computed);
-    let unions = Unions::of(root, &|node| partitions(node, catalog) && !unites(analysis, plan, catalog));
+    let unites = std::cell::LazyCell::new(|| unites(analysis, plan, catalog));
+    let unions = Unions::of(root, &|node| partitions(node, catalog) && !*unites);
     let mut out = Vec::new();
     walk(root, &Context { placeholders, catalog, computed, unions }, &mut out);
     Some(out)
