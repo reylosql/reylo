@@ -1150,9 +1150,13 @@ func reyloTimeArg[T time.Time | *time.Time](digits int, v T) any {
 		}
 		t = *v
 	}
-	// With a nanosecond more, which MySQL drops. The driver writes the zero time as 0000-00-00 without it, and midnight
-	// as a date alone, which MySQL reads as the time 00:20:26 where it takes a time of day from it.
-	return t.Truncate(time.Duration(math.Pow10(9 - digits))).Add(time.Nanosecond)
+	t = t.Truncate(time.Duration(math.Pow10(9 - digits)))
+	if t.Equal(t.Truncate(15 * time.Minute)) {
+		// It may be midnight where the DSN's zone is. The driver writes that as a date alone, which MySQL reads as the time
+		// 00:20:26 where it takes a time of day, and the zero time as 0000-00-00. MySQL drops the nanosecond.
+		t = t.Add(time.Nanosecond)
+	}
+	return t
 }
 `},
 	"reyloDay": {imports: []string{"time"}, src: `// reyloDay is the day of a date the driver gives, at midnight in UTC. The driver may give it at midnight in
