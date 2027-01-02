@@ -726,6 +726,10 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	if list, ok := strings.CutPrefix(goType, "*"); ok && t.Kind == "json" && !admitsNull(t.Schema) {
 		field = m.filled(list, field)
 	}
+	if m.pkg.target == pgx && (m.oneByte(t) || t.Label == "name") {
+		// Postgres keeps the first byte of one, and the first 63 of the other.
+		return use("reyloArg", field+", "+m.kept(t, m.writeAs(t, goType)))
+	}
 	if m.wired(t) {
 		m.pkg.uses["reyloArg"] = true
 		return fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
@@ -764,7 +768,13 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	if m.pkg.target == pgx {
 		if base := strings.TrimPrefix(goType, "*"); base == "time.Time" && (t.Kind == "date" || t.Kind == "datetime") {
 			// pgx's simple protocol writes a time.Time as the instant it is, in UTC.
-			return use("reyloWallClockArg", field)
+			field = use("reyloWallClockArg", field)
+		}
+		if t.Kind == "date" {
+			return use("reyloPostgresYears", "5874897, "+field)
+		}
+		if isStamp(t) {
+			return use("reyloPostgresYears", "294276, "+field)
 		}
 		return field
 	}
@@ -798,7 +808,9 @@ func (m *mapper) written(s Slot, goType, field string) string {
 		return m.keptText(t, m.asText(t, goType, field))
 	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && (m.pkg.codec(t) == "string" || m.pkg.codec(t) == "float64"):
 		return use("reyloMySQLDecimal", m.asText(t, goType, field))
-	case m.pkg.dialect == "sqlserver" && (t.Kind == "date" || t.Kind == "datetime"):
+	case m.pkg.dialect == "sqlserver" && t.Kind == "date":
+		return use("reyloYears", use("reyloOwnDay", field))
+	case m.pkg.dialect == "sqlserver" && t.Kind == "datetime":
 		return use("reyloYears", use("reyloWallClockArg", field))
 	case m.pkg.dialect == "sqlserver" && t.Kind == "zoned_datetime":
 		return use("reyloYears", field)
@@ -806,9 +818,12 @@ func (m *mapper) written(s Slot, goType, field string) string {
 		return use("reyloWallClockArg", field)
 	case t.Kind == "duration":
 		return use("reyloMySQLTimeArg", cut(field))
-	case t.Label == "year" && m.pkg.dialect == "mysql":
+	case m.pkg.dialect == "mysql" && (t.Label == "year" || t.Kind == "string" && strings.TrimPrefix(goType, "*") == "string"):
 		if !strings.HasPrefix(goType, "*") {
 			field = "&" + field
+		}
+		if t.Kind == "string" {
+			return use("reyloUTF8", field)
 		}
 		return use("reyloYear", field)
 	case t.Kind == "uuid":
@@ -956,11 +971,8 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && (base == "string" || base == "float64"):
 		field = m.asText(t, goType, field)
 		return use("reyloMySQLDecimal")
-	case isStamp(t) && m.pkg.codec(t) == "string":
+	case isStamp(t) && base == "string" && (m.pkg.dialect == "mysql" || m.pkg.codec(t) == "string"):
 		return m.stamp(t, goType, field, true)
-	case base == "string" && t.seconds() >= 0 && m.pkg.dialect == "mysql":
-		pointer()
-		return cut("reyloValueCut")
 	case base == "string" || base == "json.RawMessage" || t.Kind == "json":
 		return field
 	case t.Kind == "geometry" && base != "[]byte":

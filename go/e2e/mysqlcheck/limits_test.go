@@ -3,6 +3,7 @@ package mysqlcheck
 import (
 	"database/sql"
 	"encoding/json"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -38,20 +39,19 @@ func TestLimits(t *testing.T) {
 				}
 			}
 			at := "2026-12-31 23:59:59.999999"
-			// MySQL takes a point between any two numbers of a date and time, and a fraction after twelve digits.
-			for given, want := range map[string]string{at: "2026-12-31 23:59:59", "2026-01-02 03.04.05": "2026-01-02 03:04:05", "2026.01.02 03:04:05.9": "2026-01-02 03:04:05", "20260102030405.999999": "2026-01-02 03:04:05", "26010203045.999999": "2026-01-02 03:04:05", "20260102030405.999999+00:00": "", "2026-01-02": "2026-01-02 00:00:00"} {
+			for given, want := range map[string]string{at: "2026-12-31 23:59:59", "2026-01-02T03:04:05.9": "2026-01-02 03:04:05", "2026-01-02 03:04": "2026-01-02 03:04:00", "2026-01-02": "2026-01-02 00:00:00"} {
 				if _, err := (mysqldb.InsertMembersQuery{Members: []mysqldb.InsertMembersMember{{Email: given, At: &given}}}).Run(t.Context(), tx); err != nil {
 					t.Fatal(err)
-				}
-				if want == "" {
-					// In the session's time zone.
-					if err := tx.QueryRow("select cast(cast('2026-01-02 03:04:05+00:00' as datetime) as char)").Scan(&want); err != nil {
-						t.Fatal(err)
-					}
 				}
 				var stored string
 				if err := tx.QueryRow("select cast(at as char) from members where email = '" + given + "'").Scan(&stored); err != nil || stored != want {
 					t.Errorf("a datetime member of %s is stored as %s %v", given, stored, err)
+				}
+			}
+			// MySQL moves one with an offset to the session's time zone, and reads a time of day as a date.
+			for _, given := range []string{"2026-01-02T03:04:05+02:00", "2026-01-02T03:04:05Z", "10:11:12", "20260102030405", "2026-01-02 03.04.05", "2026-02-30 00:00:00"} {
+				if _, err := (mysqldb.InsertMembersQuery{Members: []mysqldb.InsertMembersMember{{Email: given, At: &given}}}).Run(t.Context(), tx); err == nil || !strings.Contains(err.Error(), "parameter :members: row 1: member at: \""+given+"\" is no ") {
+					t.Errorf("a datetime member of %s: %v", given, err)
 				}
 			}
 			for balance, want := range map[string]string{"9999999999.990": "", "-0.005": "3 digits after the point, and its type keeps 2", "10000000000": "11 digits before the point, and its type takes 10"} {
@@ -127,7 +127,7 @@ func TestRealTimes(t *testing.T) {
 			defer db.Close()
 			is := func(what string, err error) {
 				t.Helper()
-				if err == nil || !strings.Contains(err.Error(), "is no real date or time") {
+				if err == nil || !strings.Contains(err.Error(), "is no real date or time") && !strings.Contains(err.Error(), "is no civil.DateTime") {
 					t.Errorf("%s: %v", what, err)
 				}
 			}
@@ -152,7 +152,8 @@ func TestRealTimes(t *testing.T) {
 					t.Errorf("the year %d: %v", year, err)
 				}
 			}
-			for _, span := range []time.Duration{839 * time.Hour, -839 * time.Hour} {
+			// The last two are what subtracting a time nobody set gives.
+			for _, span := range []time.Duration{839 * time.Hour, -839 * time.Hour, math.MaxInt64, math.MinInt64} {
 				if _, err := (mysqldb.CastLimitsQuery{Total: "1", Span: span}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is longer than MySQL's TIME") {
 					t.Errorf("%v: %v", span, err)
 				}
@@ -165,6 +166,27 @@ func TestRealTimes(t *testing.T) {
 			// The zero time, which the driver writes as 0000-00-00, is the first instant of the year 1.
 			if r, err := (mysqldb.CastLimitsQuery{Total: "1"}).Run(ctx, db); err != nil || !r.At.IsZero() || !r.Bare.IsZero() {
 				t.Errorf("the zero time: %+v %v", r, err)
+			}
+			// A time of day taken from a date and time is its own, at midnight too, which the driver writes as a date alone.
+			for at, want := range map[time.Time]string{time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC): "00:00:00", time.Date(2026, 1, 2, 10, 11, 12, 0, time.UTC): "10:11:12", {}: "00:00:00"} {
+				if r, err := (mysqldb.ClockOfQuery{At: at}).Run(ctx, db); err != nil || *r.Clock != want {
+					t.Errorf("the clock of %v: %+v %v", at, r, err)
+				}
+				if r, err := (mysqlcodecs.ClockOfQuery{At: civil.DateTimeOf(at)}).Run(ctx, db); err != nil || *r.Clock != want {
+					t.Errorf("the clock of a civil %v: %+v %v", at, r, err)
+				}
+			}
+			for at, want := range map[string]string{"2026-01-02T10:11:12": "10:11:12", "2026-01-02": "00:00:00", "2026-01-02T10:11": "10:11:00"} {
+				if r, err := (mysqlplain.ClockOfQuery{At: at}).Run(ctx, db); err != nil || *r.Clock != want {
+					t.Errorf("the clock of %s: %+v %v", at, r, err)
+				}
+			}
+			// A cast makes text that isn't UTF-8 a null.
+			if r, err := (mysqldb.ClockOfQuery{Word: "caf\xe9"}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :word: it isn't valid UTF-8") {
+				t.Errorf("text that isn't UTF-8: %+v %v", r, err)
+			}
+			if _, err := (mysqldb.InsertUserQuery{Email: "caf\xe9", Name: "L", Role: "admin", Balance: "1"}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :email: it isn't valid UTF-8") {
+				t.Errorf("text that isn't UTF-8: %v", err)
 			}
 			var text string
 			if _, err := db.ExecContext(ctx, "delete from invoices where id = 90"); err != nil {

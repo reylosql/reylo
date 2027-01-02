@@ -127,7 +127,7 @@ func TestCommand(t *testing.T) {
 	}
 	expect("a check of stale code", nil, check, 1, "✗ db/old.sql.go is left over from a query that is gone", "✗ other/list.sql.go is out of date")
 	unchanged("a check of stale code", before)
-	expect("the run it asks for", nil, all, 0, "✓ Wrote 2 files in 2 packages")
+	expect("the run it asks for", nil, all, 0, "✓ Wrote 1 file and removed 1 in 2 packages")
 	if held := written(); held["db/old.sql.go"] != "" || held["other/list.sql.go"] == before["other/list.sql.go"] {
 		t.Errorf("left %v", slices.Sorted(maps.Keys(held)))
 	}
@@ -141,4 +141,13 @@ func TestCommand(t *testing.T) {
 	if names, err := filepath.Glob(filepath.Join(root, "other", "*.go")); err != nil || len(names) != 2 || filepath.Base(names[0]) != "List.sql.go" {
 		t.Errorf("left %v %v", names, err)
 	}
+
+	// A script beside the queries isn't their package.
+	put("other/a_script.go", "//go:build ignore\n\npackage main\n\nfunc main() {}\n")
+	expect("a script beside a package", nil, check, 0, "» No change to 2 packages")
+	if err := os.Remove(filepath.Join(root, "other", "List.sql")); err != nil {
+		t.Fatal(err)
+	}
+	expect("a check's own run", nil, []string{"generate:go", "./...", "--url", "sqlite:./app.db?a=1&b=2", "--check"}, 1, "go tool reylo generate:go ./... --url 'sqlite:./app.db?a=1&b=2'")
+	expect("a package whose queries are gone", nil, []string{"generate:go", "./other"}, 0, "✓ Removed 2 files in other")
 }

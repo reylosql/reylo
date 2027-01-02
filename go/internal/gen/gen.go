@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/build"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"io"
@@ -170,19 +172,38 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		lead, run := "To write what the queries need now:", "go tool "+cmd
 		for _, a := range args {
 			if a != "--check" {
-				run += " " + a
+				run += " " + shellWord(a)
 			}
 		}
 		fmt.Fprintf(stderr, "  %s\n    %s\n", paint(stderr, "2", lead), paint(stderr, "36", run))
 		return 1
 	}
+	gone := 0
 	for _, c := range changes {
 		if err := c.write(); err != nil {
 			return refuse(err)
 		}
+		if c.src == nil {
+			gone++
+		}
 	}
-	fmt.Fprintf(stdout, "%s Wrote %s in %s\n", paint(stdout, "32", "✓"), count(len(changes), "file"), in)
+	did := "Wrote " + count(len(changes)-gone, "file")
+	switch {
+	case gone == len(changes):
+		did = "Removed " + count(gone, "file")
+	case gone > 0:
+		did += fmt.Sprintf(" and removed %d", gone)
+	}
+	fmt.Fprintf(stdout, "%s %s in %s\n", paint(stdout, "32", "✓"), did, in)
 	return 0
+}
+
+// shellWord is an argument as a shell takes it.
+func shellWord(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@%+=:,./_-") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // paint is text in a terminal's style, or as it is where w is no terminal or NO_COLOR is set.
@@ -448,8 +469,8 @@ func packageOf(path string) (string, error) {
 		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") || generated(filepath.Join(path, n)) {
 			continue
 		}
-		f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(path, n), nil, parser.PackageClauseOnly)
-		if err == nil {
+		f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(path, n), nil, parser.PackageClauseOnly|parser.ParseComments)
+		if err == nil && !aside(f) {
 			return f.Name.Name, nil
 		}
 	}
@@ -460,9 +481,25 @@ func packageOf(path string) (string, error) {
 	return packageName(filepath.Base(abs)), nil
 }
 
-// ours says whether path is a file this generator writes, by its name and its first line.
+// aside says whether a file is never built with its directory's package: a script that go run takes, or a list of
+// tools, whose build constraint asks for a tag no build sets.
+func aside(f *ast.File) bool {
+	for _, group := range f.Comments {
+		for _, c := range group.List {
+			if c.Pos() > f.Package || !constraint.IsGoBuild(c.Text) {
+				continue
+			}
+			of, err := constraint.Parse(c.Text)
+			return err == nil && of.Eval(func(string) bool { return true }) && !of.Eval(func(tag string) bool { return tag != "ignore" && tag != "tools" })
+		}
+	}
+	return false
+}
+
+// ours says whether path is a file this generator writes, by its name, in any case, and its first line.
 func ours(path string) bool {
-	return (strings.HasSuffix(path, ".sql.go") || filepath.Base(path) == "reylo.go") && generated(path)
+	name := strings.ToLower(filepath.Base(path))
+	return (strings.HasSuffix(name, ".sql.go") || name == "reylo.go") && generated(path)
 }
 
 func generated(path string) bool {

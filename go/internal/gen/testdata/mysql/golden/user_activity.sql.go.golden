@@ -25,7 +25,7 @@ type UserActivityRow struct {
 
 // Run runs the statement and returns every row.
 func (q UserActivityQuery) Run(ctx context.Context, db DBTX) ([]UserActivityRow, error) {
-	rows, err := db.QueryContext(ctx, userActivitySQL, q.UserID, q.Pattern, q.UserID)
+	rows, err := db.QueryContext(ctx, userActivitySQL, q.UserID, reyloNamed("user_activity.sql: parameter :pattern", reyloUTF8(&q.Pattern)), q.UserID)
 	if err != nil {
 		return nil, err
 	}
@@ -34,7 +34,7 @@ func (q UserActivityQuery) Run(ctx context.Context, db DBTX) ([]UserActivityRow,
 
 // All runs the statement and yields its rows as they arrive.
 func (q UserActivityQuery) All(ctx context.Context, db DBTX) iter.Seq2[UserActivityRow, error] {
-	return reyloEach(ctx, db, userActivitySQL, []any{q.UserID, q.Pattern, q.UserID}, scanUserActivityRow)
+	return reyloEach(ctx, db, userActivitySQL, []any{q.UserID, reyloNamed("user_activity.sql: parameter :pattern", reyloUTF8(&q.Pattern)), q.UserID}, scanUserActivityRow)
 }
 
 func scanUserActivityRow(rows *sql.Rows) (r UserActivityRow, err error) {

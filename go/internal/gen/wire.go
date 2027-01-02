@@ -24,7 +24,7 @@ func (m *mapper) wired(t *Type) bool {
 		// pgx takes a net.HardwareAddr for a bytea where it asks for no types, and knows no extension's type.
 		return true
 	}
-	if isVector(t) || isSparse(t) || isComposite(t) || m.civil(t) || m.pkg.money(t) || isRange(t) || m.via(t) != "" || t.Kind == "geometry" || t.Kind == "duration" || t.Kind == "time" && m.pkg.codec(t) == "string" {
+	if isVector(t) || isSparse(t) || isComposite(t) || m.civil(t) || m.pkg.money(t) || isRange(t) || m.via(t) != "" || t.Kind == "geometry" || t.Kind == "duration" || t.Kind == "time" && m.pkg.codec(t) == "string" || m.pkg.codec(t) == "net/netip.Addr" {
 		return true
 	}
 	if t.Kind != "array" || t.Element == nil || t.Element.Type == nil || postgresText(t) {
@@ -34,8 +34,8 @@ func (m *mapper) wired(t *Type) bool {
 	// An array of a type the database defines, whose label its schema qualifies, a domain's too, of the one built-in's
 	// pgx leaves out, or of JSON. And one that pgx can't write where it asks the server for no types, as a
 	// connection through PgBouncer has it do: of a Go type it doesn't know, or of time.Time for a date or a time
-	// with no zone, which it takes for an instant there and moves to UTC.
-	return strings.Contains(t.Label, ".") || strings.Contains(e.Label, ".") || e.Label == "timetz" || e.Kind == "json" || e.Kind == "json_encoded" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
+	// with no zone, which it takes for an instant there and moves to UTC. And of any time, whose year pgx may overflow.
+	return strings.Contains(t.Label, ".") || strings.Contains(e.Label, ".") || e.Label == "timetz" || e.Kind == "json" || e.Kind == "json_encoded" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || isStamp(e) && m.pkg.codec(e) == "time.Time" || m.wired(e)
 }
 
 // civil says whether t is a date or a time read as one of package civil's: a time finer than the database's,
@@ -276,7 +276,7 @@ func (m *mapper) readAs(t *Type, typ, at string) string {
 // writeAs is the writer of a value of t from typ as the text Postgres reads, nil for a null.
 func (m *mapper) writeAs(t *Type, typ string) string {
 	return m.wire(t, typ, "", "reyloTextOf", map[string]string{
-		"null": "reyloOrNull", "exact": "reyloWriteExact", "pgvector": "reyloWritePgvector", "geom": "reyloWriteGeom", "geometry": "reyloWriteGeometry", "joined": "reyloWriteJoined", "array": "reyloWriteArray", "hstore": "reyloWriteHstore", "vector": "reyloWriteVector", "json": "reyloWriteJSON", "interval": "reyloWriteInterval", "civil": "reyloWriteCivil", "money": "reyloWriteMoney", "range": "reyloWriteRange", "multirange": "reyloWriteMultirange", "list": "reyloWriteList",
+		"null": "reyloOrNull", "exact": "reyloWriteExact", "pgvector": "reyloWritePgvector", "geom": "reyloWriteGeom", "geometry": "reyloWriteGeometry", "joined": "reyloWriteJoined", "array": "reyloWriteArray", "hstore": "reyloWriteHstore", "vector": "reyloWriteVector", "json": "reyloWriteJSON", "interval": "reyloWriteInterval", "civil": "reyloWriteCivil", "addr": "reyloWriteAddr", "money": "reyloWriteMoney", "range": "reyloWriteRange", "multirange": "reyloWriteMultirange", "list": "reyloWriteList",
 	})
 }
 
@@ -340,6 +340,8 @@ func (m *mapper) unlimited(t *Type, typ, at, known string, kinds map[string]stri
 		kind = "interval"
 	case m.civil(t):
 		kind = "civil"
+	case base == "netip.Addr":
+		kind = "addr"
 	case t.Kind == "time" && base == "string" && !t.Offset:
 		kind = "clock"
 	case m.pkg.money(t):

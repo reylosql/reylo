@@ -228,6 +228,16 @@ func TestCastLimits(t *testing.T) {
 			t.Errorf("a money of %s: %v", price, err)
 		}
 	}
+	// SQL Server reads text with no number in it as the money 0.
+	for _, price := range []string{"", "-", " "} {
+		q.Price = price
+		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :price: \""+price+"\" is no number") {
+			t.Errorf("a money of %q: %v", price, err)
+		}
+		if _, err := (mssqldb.InsertInvoiceQuery{Total: "1", Discount: &price}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :discount: \""+price+"\" is no number") {
+			t.Errorf("a money of %q: %v", price, err)
+		}
+	}
 	coded := mssqlcodecs.CastLimitsQuery{Total: decimal.RequireFromString("9999.99"), At: civil.DateTimeOf(last), Legacy: civil.DateTimeOf(last), Minute: civil.DateTimeOf(last), Opens: civil.TimeOf(last), Price: decimal.RequireFromString("-1.2064")}
 	cr, err := coded.Run(ctx, db)
 	if err != nil {

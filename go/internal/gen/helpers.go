@@ -288,6 +288,46 @@ func reyloWallClockArg[T time.Time | *time.Time](v T) any {
 	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
 }
 `},
+	"reyloPostgresYears": {imports: []string{"fmt", "time", pgtypePath}, needs: []string{"reyloUnwritten"}, src: `// reyloPostgresYears is a date or a time as pgx takes it, or an error for a year past the last Postgres has, or before
+// its first, 4713 BC. pgx counts from the year 2000 in an integer, which another year overflows: it would send
+// Go's last time as one in 1 BC.
+func reyloPostgresYears(last int, v any) any {
+	var t time.Time
+	switch v := v.(type) {
+	case time.Time:
+		t = v
+	case *time.Time:
+		if v != nil {
+			t = *v
+		}
+	case pgtype.Date:
+		t = v.Time
+	case pgtype.Timestamp:
+		t = v.Time
+	case pgtype.Timestamptz:
+		t = v.Time
+	}
+	if year := t.UTC().Year(); year > last || year < -4712 {
+		return reyloUnwritten{fmt.Errorf("the year %d is not one of Postgres's, from 4713 BC to %d", year, last)}
+	}
+	return v
+}
+`},
+	"reyloOwnDay": {imports: []string{"time"}, src: `// reyloOwnDay binds a date as the value's own day, at midnight in UTC, or nil for a nil pointer.
+func reyloOwnDay[T time.Time | *time.Time](v T) any {
+	var t time.Time
+	switch v := any(v).(type) {
+	case time.Time:
+		t = v
+	case *time.Time:
+		if v == nil {
+			return nil
+		}
+		t = *v
+	}
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+}
+`},
 	"reyloYears": {imports: []string{"fmt", "time"}, needs: []string{"reyloUnwritten"}, src: `// reyloYears is a time as SQL Server takes it, or an error for a year it doesn't have, there or in UTC: go-mssqldb
 // would send the first or the last instant it does.
 func reyloYears(v any) any {
@@ -509,14 +549,15 @@ func reyloMySQLTimeArg[T time.Duration | *time.Duration](digits int, v T) any {
 		}
 		d = *v
 	}
+	const most = 838*time.Hour + 59*time.Minute + 59*time.Second
+	d = d.Truncate(time.Duration(math.Pow10(9 - digits)))
+	if d > most || d < -most {
+		// MySQL makes a longer one the longest it holds.
+		return reyloUnwritten{fmt.Errorf("%v is longer than MySQL's TIME, whose most is 838:59:59", d)}
+	}
 	sign := ""
 	if d < 0 {
 		sign, d = "-", -d
-	}
-	d = d.Truncate(time.Duration(math.Pow10(9 - digits)))
-	if d > 838*time.Hour+59*time.Minute+59*time.Second {
-		// MySQL makes a longer one the longest it holds.
-		return reyloUnwritten{fmt.Errorf("%s%v is longer than MySQL's TIME, whose most is 838:59:59", sign, d)}
 	}
 	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
 }
@@ -527,18 +568,24 @@ func reyloParseRaw(src any) (json.RawMessage, error) {
 	return json.RawMessage(s), err
 }
 `},
-	"reyloRawArg": {imports: []string{"encoding/json"}, src: `// reyloRawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
+	"reyloRawArg": {imports: []string{"encoding/json", "errors", "unicode/utf8"}, needs: []string{"reyloUnwritten"}, src: `// reyloRawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
 func reyloRawArg(v json.RawMessage) any {
 	if v == nil {
 		return "null"
 	}
+	if !utf8.Valid(v) {
+		return reyloUnwritten{errors.New("it isn't valid UTF-8")}
+	}
 	return string(v)
 }
 `},
-	"reyloRawOrNull": {imports: []string{"encoding/json"}, src: `// reyloRawOrNull binds a JSON document as its text, or SQL NULL for nil.
+	"reyloRawOrNull": {imports: []string{"encoding/json", "errors", "unicode/utf8"}, needs: []string{"reyloUnwritten"}, src: `// reyloRawOrNull binds a JSON document as its text, or SQL NULL for nil.
 func reyloRawOrNull(v json.RawMessage) any {
 	if v == nil {
 		return nil
+	}
+	if !utf8.Valid(v) {
+		return reyloUnwritten{errors.New("it isn't valid UTF-8")}
 	}
 	return string(v)
 }
@@ -1103,12 +1150,9 @@ func reyloTimeArg[T time.Time | *time.Time](digits int, v T) any {
 		}
 		t = *v
 	}
-	t = t.Truncate(time.Duration(math.Pow10(9 - digits)))
-	if t.IsZero() {
-		// The driver writes the zero time as 0000-00-00, and a nanosecond past it, which MySQL drops, as 0001-01-01.
-		t = t.Add(time.Nanosecond)
-	}
-	return t
+	// With a nanosecond more, which MySQL drops. The driver writes the zero time as 0000-00-00 without it, and midnight
+	// as a date alone, which MySQL reads as the time 00:20:26 where it takes a time of day from it.
+	return t.Truncate(time.Duration(math.Pow10(9 - digits))).Add(time.Nanosecond)
 }
 `},
 	"reyloDay": {imports: []string{"time"}, src: `// reyloDay is the day of a date the driver gives, at midnight in UTC. The driver may give it at midnight in
@@ -1879,14 +1923,16 @@ func reyloWriteStamp(kind string) func(string) (*string, error) {
 }
 `},
 	"reyloRealTime": {imports: []string{"fmt", "strings", "time"}, needs: []string{"reyloUnwritten"}, src: `// reyloRealTime binds a date's or a time's text, or an error where there's no such day or time of day. MySQL's CAST
-// makes one NULL, and a filter that a null turns off then keeps every row.
+// makes one NULL, and a filter that a null turns off then keeps every row. A space parts the two, since MySQL reads the
+// time of day 00:20:26 from text with a T.
 func reyloRealTime(text string) any {
 	const layout = "2006-01-02 15:04:05"
-	at, _, _ := strings.Cut(strings.Replace(text, "T", " ", 1), ".")
+	sent := strings.Replace(text, "T", " ", 1)
+	at, _, _ := strings.Cut(sent, ".")
 	if _, err := time.Parse(layout[:min(len(at), len(layout))], at); err != nil {
 		return reyloUnwritten{fmt.Errorf("%q is no real date or time, in the years 0 to 9999", text)}
 	}
-	return text
+	return sent
 }
 `},
 	"reyloStampArg": {needs: []string{"reyloStamp", "reyloRealTime"}, src: `// reyloStampArg binds a date's or a time's text, or nil for a nil pointer.
@@ -1897,6 +1943,10 @@ func reyloStampArg(kind string, digits int, v *string) any {
 	s, err := reyloStamp(kind, digits, *v)
 	if err != nil {
 		return reyloUnwritten{err}
+	}
+	if at := "0000-00-00 00:00:00"; kind != "date" && len(s) < len(at) {
+		// A date alone, or without its seconds, whose time of day MySQL would read as another.
+		s += at[len(s):]
 	}
 	return reyloRealTime(s)
 }
@@ -2449,9 +2499,27 @@ func reyloParseBit(src any) (bool, error) {
 	return v != 0, err
 }
 `},
+	"reyloWriteAddr": {imports: []string{"fmt", "net/netip"}, src: `// reyloWriteAddr writes an address, or an error for one with a zone, which Postgres keeps none of.
+func reyloWriteAddr(v netip.Addr) (*string, error) {
+	if !v.IsValid() {
+		return nil, nil
+	}
+	if v.Zone() != "" {
+		return nil, fmt.Errorf("%v has a zone, which Postgres doesn't keep", v)
+	}
+	s := v.String()
+	return &s, nil
+}
+`},
 	"reyloWriteCivil": {imports: []string{civilPath, "fmt"}, src: `// reyloWriteCivil writes a date or a time with no zone, cut to the microsecond, the finest Postgres holds,
 // which rounds a finer one: 23:59:59.999999999 up to the next day. Postgres writes the year 0 as 1 BC.
-func reyloWriteCivil[T civil.Date | civil.Time | civil.DateTime](v T) (*string, error) {
+func reyloWriteCivil[T interface {
+	civil.Date | civil.Time | civil.DateTime
+	IsValid() bool
+}](v T) (*string, error) {
+	if !v.IsValid() {
+		return nil, fmt.Errorf("%v is no %T", v, v)
+	}
 	var s, bc string
 	era := func(d *civil.Date) {
 		if d.Year < 1 {
@@ -2482,11 +2550,17 @@ func reyloCivilDateArg(v *civil.Date) any {
 	return reyloRealTime(v.String())
 }
 `},
-	"reyloCivilTimeArg": {imports: []string{civilPath, "math"}, needs: []string{"reyloRealTime"}, src: `// reyloCivilTimeArg cuts a time to digits of a second, 6 on MySQL where its type keeps no fewer, since it rounds a
+	"reyloCivilTimeArg": {imports: []string{civilPath, "fmt", "math"}, needs: []string{"reyloRealTime"}, src: `// reyloCivilTimeArg cuts a time to digits of a second, 6 on MySQL where its type keeps no fewer, since it rounds a
 // finer one: 23:59:59.999999999 up to the next day.
-func reyloCivilTimeArg[T civil.Time | civil.DateTime](digits int, v *T) any {
+func reyloCivilTimeArg[T interface {
+	civil.Time | civil.DateTime
+	IsValid() bool
+}](digits int, v *T) any {
 	if v == nil {
 		return nil
+	}
+	if !(*v).IsValid() {
+		return reyloUnwritten{fmt.Errorf("%v is no %T", *v, *v)}
 	}
 	keep := int(math.Pow10(9 - digits))
 	switch v := any(*v).(type) {
@@ -2707,6 +2781,10 @@ func reyloDecimal(parameter, typ string, whole, scale int, v *string) reyloParam
 		return reyloParam{typ, nil}
 	}
 	text := strings.TrimSpace(*v)
+	if !strings.ContainsAny(text, "0123456789") {
+		// SQL Server reads "" and "-" as the money 0.
+		return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{fmt.Errorf("%q is no number", *v)})}
+	}
 	before, after, _ := strings.Cut(strings.TrimLeft(text, "+-"), ".")
 	before, after = strings.TrimLeft(before, "0"), strings.TrimRight(after, "0")
 	if strings.Trim(before+after, "0123456789") != "" {
@@ -2826,7 +2904,7 @@ func reyloTwoByteHeld(page reyloTwoByte, n int, v *string) any {
 	return *v
 }
 `},
-	"reyloDateTime": {imports: []string{"time"}, needs: []string{"reyloDeclared"}, src: `// reyloDateTime declares a date, a datetime or a smalldatetime, whose value reyloWallClockArg gives: as a
+	"reyloDateTime": {imports: []string{"time"}, needs: []string{"reyloDeclared"}, src: `// reyloDateTime declares a datetime or a smalldatetime, whose value reyloWallClockArg gives: as a
 // datetime2 where the type doesn't hold the value, which SQL Server would otherwise round to one it does,
 // or refuse.
 func reyloDateTime(typ string, v any) reyloParam {
@@ -2836,8 +2914,6 @@ func reyloDateTime(typ string, v any) reyloParam {
 	}
 	held := false
 	switch typ {
-	case "date":
-		held = t.Equal(t.Truncate(24 * time.Hour))
 	case "datetime":
 		// Its ticks are 1/300 of a second, which go-mssqldb reads to the millisecond: .000, .003 and .007.
 		tick := t.Nanosecond() / 1e6 % 10
@@ -2976,7 +3052,19 @@ func reyloOneByte[T any](write func(T) (*string, error)) func(T) (*string, error
 	}
 }
 `},
-	"reyloTextHeld": {needs: []string{"reyloHolds", "reyloUnwritten"}, src: `// reyloTextHeld is text as it is sent, or an error where the type written for it doesn't hold it whole.
+	"reyloUTF8": {imports: []string{"errors", "unicode/utf8"}, needs: []string{"reyloUnwritten"}, src: `// reyloUTF8 binds text, or nil for a nil pointer. Of text that isn't UTF-8 MySQL keeps only the start in some columns,
+// and a cast makes it NULL.
+func reyloUTF8(v *string) any {
+	if v == nil {
+		return nil
+	}
+	if !utf8.ValidString(*v) {
+		return reyloUnwritten{errors.New("it isn't valid UTF-8")}
+	}
+	return *v
+}
+`},
+	"reyloTextHeld": {needs: []string{"reyloHolds", "reyloUTF8"}, src: `// reyloTextHeld is text as it is sent, or an error where the type written for it doesn't hold it whole.
 func reyloTextHeld(n int, exactly bool, unit string, v *string) any {
 	if v == nil {
 		return nil
@@ -2984,7 +3072,7 @@ func reyloTextHeld(n int, exactly bool, unit string, v *string) any {
 	if err := reyloHolds(n, exactly, unit, *v); err != nil {
 		return reyloUnwritten{err}
 	}
-	return *v
+	return reyloUTF8(v)
 }
 `},
 	"reyloBytesHeld": {needs: []string{"reyloHolds", "reyloUnwritten"}, src: `// reyloBytesHeld is bytes as they are sent, or an error where the type written for them doesn't hold them whole.
@@ -3052,10 +3140,14 @@ func reyloCut[T any](digits int, write func(T) (*string, error)) func(T) (*strin
 	}
 }
 `},
-	"reyloValueWithin": {needs: []string{"reyloKeeps", "reyloUnwritten"}, src: `// reyloValueWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
+	"reyloValueWithin": {imports: []string{"fmt", "strings"}, needs: []string{"reyloKeeps", "reyloUnwritten"}, src: `// reyloValueWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
 func reyloValueWithin(whole, scale int, v *string) any {
 	if v == nil {
 		return nil
+	}
+	if !strings.ContainsAny(*v, "0123456789") {
+		// SQL Server reads "" and "-" as the money 0.
+		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
 	}
 	if err := reyloKeeps(*v, whole, scale); err != nil {
 		return reyloUnwritten{err}
@@ -3086,34 +3178,6 @@ func reyloMySQLWithin(whole, scale int, v *string) any {
 		return reyloValueWithin(whole, scale, &text)
 	}
 	return sent
-}
-`},
-	"reyloValueCut": {needs: []string{"reyloCutText"}, src: `// reyloValueCut is the text of MySQL's date and time as it is sent, cut to the digits of a second that its type keeps.
-// Their point follows six numbers, or one or two of eleven digits or more, since MySQL takes a point between any two.
-func reyloValueCut(digits int, v *string) any {
-	if v == nil {
-		return nil
-	}
-	numbers, count, within := 0, 0, false
-	for i, c := range *v {
-		if c == '.' && (numbers >= 6 || numbers <= 2 && count >= 11) {
-			fraction := reyloCutText((*v)[i:], digits)
-			if digits == 0 {
-				// A point, since MySQL reads no offset right after eleven digits or more.
-				fraction = ".0" + fraction
-			}
-			return (*v)[:i] + fraction
-		}
-		digit := c >= '0' && c <= '9'
-		if digit {
-			count++
-			if !within {
-				numbers++
-			}
-		}
-		within = digit
-	}
-	return *v
 }
 `},
 	"reyloKeptTime": {imports: []string{"math", "strings", "time"}, needs: []string{"reyloDeclared"}, src: `// reyloKeptTime declares a time as the type the statement gives it, which a result takes or arithmetic needs, with a

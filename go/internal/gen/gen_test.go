@@ -376,7 +376,15 @@ func TestPackageFiles(t *testing.T) {
 	put("b.sql", "select 2")
 	put("db.go", "package db\n")
 
+	// Neither is the package's, and either comes before its own file.
+	put("aa.go", "//go:build ignore\n\npackage main\n")
+	put("ab.go", "// Tools.\n\n//go:build tools\n\npackage tools\n")
 	dirs, err := inputs([]string{filepath.Join(dir, "a.sql")})
+	if len(dirs) != 1 || dirs[0].name != "db" {
+		t.Fatalf("its package: %+v", dirs)
+	}
+	os.Remove(filepath.Join(dir, "aa.go"))
+	os.Remove(filepath.Join(dir, "ab.go"))
 	if err != nil || len(dirs) != 1 || len(dirs[0].files) != 2 {
 		t.Fatalf("a .sql file's package: %+v %v", dirs, err)
 	}

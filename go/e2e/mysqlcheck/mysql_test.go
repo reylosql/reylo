@@ -204,7 +204,7 @@ func mysqlRun(t *testing.T, dsn string) {
 			t.Errorf("%d users inserted as %q, %v", n, role, err)
 		}
 	}
-	if _, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "r@x", Name: "a\xffb", Role: "admin"}}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "member name: text that isn't valid UTF-8") {
+	if _, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "r@x", Name: "a\xffb", Role: "admin"}}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "member name: it isn't valid UTF-8") {
 		t.Errorf("text that isn't UTF-8 was written, %v", err)
 	}
 	if n, err := (mysqldb.InsertUsersRowsQuery{}).Run(ctx, db); err != nil || n != 0 {

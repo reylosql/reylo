@@ -988,7 +988,7 @@ func reyloClockArg(v *string) any {
 	return s
 }
 
-// reyloDateTime declares a date, a datetime or a smalldatetime, whose value reyloWallClockArg gives: as a
+// reyloDateTime declares a datetime or a smalldatetime, whose value reyloWallClockArg gives: as a
 // datetime2 where the type doesn't hold the value, which SQL Server would otherwise round to one it does,
 // or refuse.
 func reyloDateTime(typ string, v any) reyloParam {
@@ -998,8 +998,6 @@ func reyloDateTime(typ string, v any) reyloParam {
 	}
 	held := false
 	switch typ {
-	case "date":
-		held = t.Equal(t.Truncate(24 * time.Hour))
 	case "datetime":
 		// Its ticks are 1/300 of a second, which go-mssqldb reads to the millisecond: .000, .003 and .007.
 		tick := t.Nanosecond() / 1e6 % 10
@@ -1028,6 +1026,10 @@ func reyloDecimal(parameter, typ string, whole, scale int, v *string) reyloParam
 		return reyloParam{typ, nil}
 	}
 	text := strings.TrimSpace(*v)
+	if !strings.ContainsAny(text, "0123456789") {
+		// SQL Server reads "" and "-" as the money 0.
+		return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{fmt.Errorf("%q is no number", *v)})}
+	}
 	before, after, _ := strings.Cut(strings.TrimLeft(text, "+-"), ".")
 	before, after = strings.TrimLeft(before, "0"), strings.TrimRight(after, "0")
 	if strings.Trim(before+after, "0123456789") != "" {
@@ -1453,6 +1455,21 @@ func reyloOrEmpty[S ~[]E, E any](s S) S {
 	return s
 }
 
+// reyloOwnDay binds a date as the value's own day, at midnight in UTC, or nil for a nil pointer.
+func reyloOwnDay[T time.Time | *time.Time](v T) any {
+	var t time.Time
+	switch v := any(v).(type) {
+	case time.Time:
+		t = v
+	case *time.Time:
+		if v == nil {
+			return nil
+		}
+		t = *v
+	}
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+}
+
 // reyloPagewindows1252 are the characters past ASCII of the code page windows-1252.
 const reyloPagewindows1252 = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ\u00a0¡¢£¤¥¦§¨©ª«¬\u00ad®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ"
 
@@ -1709,6 +1726,18 @@ func reyloTextHeld(n int, exactly bool, unit string, v *string) any {
 	if err := reyloHolds(n, exactly, unit, *v); err != nil {
 		return reyloUnwritten{err}
 	}
+	return reyloUTF8(v)
+}
+
+// reyloUTF8 binds text, or nil for a nil pointer. Of text that isn't UTF-8 MySQL keeps only the start in some columns,
+// and a cast makes it NULL.
+func reyloUTF8(v *string) any {
+	if v == nil {
+		return nil
+	}
+	if !utf8.ValidString(*v) {
+		return reyloUnwritten{errors.New("it isn't valid UTF-8")}
+	}
 	return *v
 }
 
@@ -1738,6 +1767,10 @@ func (u reyloUnwritten) GoString() string { return "a value" }
 func reyloValueWithin(whole, scale int, v *string) any {
 	if v == nil {
 		return nil
+	}
+	if !strings.ContainsAny(*v, "0123456789") {
+		// SQL Server reads "" and "-" as the money 0.
+		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
 	}
 	if err := reyloKeeps(*v, whole, scale); err != nil {
 		return reyloUnwritten{err}
