@@ -1,6 +1,6 @@
 # reylo-build
 
-Build-script codegen for [`reylo`](https://crates.io/crates/reylo), compiling `.sql` files into typed sqlx modules in Cargo's `OUT_DIR`:
+Build-script codegen for [`reylo`](https://crates.io/crates/reylo), compiling `.sql` files into typed sqlx or tokio-postgres modules in Cargo's `OUT_DIR`:
 
 ```toml
 [dependencies]
@@ -22,6 +22,8 @@ fn main() {
         .run();
 }
 ```
+
+For [tokio-postgres](https://reylo.dev/docs/rust#tokio-postgres), call `reylo_build::rust_tokio_postgres()` instead.
 
 Include it in your crate:
 

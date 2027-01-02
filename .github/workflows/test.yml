@@ -45,7 +45,7 @@ permissions:
 
 env:
   # Test and check the same drivers. The sqlx 0.8 compatibility build can't be combined with 0.9.
-  REYLO_RUST_TEST_FEATURES: reylo/mysql,reylo/sqlite,reylo/chrono,reylo/time,reylo/jiff,reylo-build/mysql,reylo-build/sqlite
+  REYLO_RUST_TEST_FEATURES: reylo/mysql,reylo/sqlite,reylo/tokio_postgres_0_7,reylo/chrono,reylo/time,reylo/jiff,reylo/tiberius_0_13,reylo/clickhouse_0_15,reylo-build/mysql,reylo-build/sqlite,reylo-build/sqlserver,reylo-build/clickhouse
 
 # A pull request's new commit cancels the run of its last one, which checked code that is gone. Main's runs
 # queue: one runs at a time, and a newer push takes the place of the one waiting, whose commit it contains, so
@@ -95,7 +95,7 @@ jobs:
           everything() {
             echo engine=true
             echo "tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine-sqlserver -p reylo-engine -p reylo-cli -p reylo-oracle -p reylo-build -p reylo-macros -p reylo --features $REYLO_RUST_TEST_FEATURES"
-            echo 'engine_parts=["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'
+            echo 'engine_parts=["crates","demos","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'
             echo "shards=[\"postgres-1\",\"postgres-2\",\"sqlite\",\"mysql-1\",\"mysql-2\",\"mysql-slow\",\"clickhouse\",\"sqlserver\"${1-}]"
             echo playground=true
             echo postgres19=true
@@ -121,7 +121,7 @@ jobs:
           # oracle reads, the format's schema and examples the engine's tests and the oracle read, the validators'
           # measurements the engine's tests read, and this workflow and the scripts its jobs run reach every database.
           # The other workflows and their scripts run none of these jobs, so they reach none.
-          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|pgdg|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$)' <<<"$files"; then
+          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|pgdg|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$|\.github/scripts/rust-filter-errors\.ts$)' <<<"$files"; then
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -156,8 +156,8 @@ jobs:
           $clickhouse && { tests="$tests -p reylo-engine-clickhouse"; shards="$shards,\"clickhouse\""; }
           # The binary's own crates, the migrations and the command line, which link every database; the
           # migrations' tests run in parts of their own.
-          parts='["crates"]'
-          $binary && { tests="$tests -p reylo-cli"; parts='["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'; }
+          parts='["crates","demos"]'
+          $binary && { tests="$tests -p reylo-cli"; parts='["crates","demos","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'; }
           # The Rust crate on each of its databases, whose own tests (tests/migrate.rs) run on all three.
           $rust && tests="$tests -p reylo-build -p reylo-macros -p reylo --features $REYLO_RUST_TEST_FEATURES"
           if [ -z "$tests" ]; then
@@ -414,17 +414,23 @@ jobs:
       contents: read
 
   # Every kind of value, in every place a statement can hold one, through the Rust the binary above writes
-  # (rust/matrix/matrix.ts), on the oldest and the newest sqlx: each comes back exactly or is refused, as
+  # (rust/matrix/matrix.ts), on the oldest and the newest sqlx, and SQL Server's on tiberius
+  # (rust/matrix/sqlserver.ts) and ClickHouse's on the clickhouse crate (rust/matrix/clickhouse.ts), a job for each
+  # database: each comes back exactly or is refused, as
   # rust/matrix/results/ says. Every pull request runs it, since what the binary infers picks the Rust types.
   rust-values:
     if: ${{ !github.event.repository.private }}
-    name: Send every value through Rust
+    name: Send every value through Rust (${{ matrix.database }})
     needs: binary
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [postgres, mysql, sqlserver, clickhouse]
     services:
       postgres:
-        image: pgvector/pgvector:pg18
+        image: ${{ matrix.database == 'postgres' && 'pgvector/pgvector:pg18' || '' }}
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -435,7 +441,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       mysql:
-        image: mysql:8.4
+        image: ${{ matrix.database == 'mysql' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
         ports:
@@ -445,10 +451,37 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 60
+      # SQL Server 2022 for Linux, on x86-64 alone. Its sa password is the run's own, never a secret kept anywhere.
+      sqlserver:
+        image: ${{ matrix.database == 'sqlserver' && 'mcr.microsoft.com/mssql/server:2022-latest' || '' }}
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: Rx-${{ github.run_id }}-pw
+        ports:
+          - 14333:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -Q 'select 1' -b -o /dev/null"
+          --health-interval 3s
+          --health-timeout 10s
+          --health-retries 60
+      clickhouse:
+        image: ${{ matrix.database == 'clickhouse' && 'clickhouse/clickhouse-server:26.8' || '' }}
+        env:
+          CLICKHOUSE_PASSWORD: reylo
+        ports:
+          - 28123:8123
+        options: >-
+          --ulimit nofile=262144:262144
+          --health-cmd "clickhouse-client --password reylo --query 'SELECT 1'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
     env:
       CARGO_INCREMENTAL: "0"
       REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
       REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
+      REYLO_TEST_CLICKHOUSE: http://default:reylo@127.0.0.1:28123
+      REYLO_TEST_SQLSERVER: sqlserver://sa:Rx-${{ github.run_id }}-pw@127.0.0.1:14333/master?encrypt=true&trustServerCertificate=true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -465,21 +498,46 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/engine/reylo"
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
-      - name: Install PostGIS in the Postgres server
+      # The filter macros link the engine's crates, which build from what this fetches and patches.
+      - run: engine/build.sh --prepare
+      - if: matrix.database == 'postgres'
+        name: Install PostGIS in the Postgres server
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
         run: docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
-      - run: node rust/matrix/matrix.ts sqlite
-      - name: Send MySQL's values through both sqlx versions
+      - if: matrix.database == 'mysql'
+        run: node rust/matrix/matrix.ts sqlite
+      - if: matrix.database == 'mysql'
+        name: Send MySQL's values through both sqlx versions
         env:
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
         run: |
           node rust/matrix/matrix.ts mysql
           node rust/matrix/matrix.ts mysql --chrono --sqlx 0.8
-      - name: Send Postgres's values through both sqlx versions
+      - if: matrix.database == 'postgres'
+        name: Send Postgres's values through both sqlx versions
         run: |
           node rust/matrix/matrix.ts postgres
           node rust/matrix/matrix.ts postgres --chrono --sqlx 0.8
+      - if: matrix.database == 'postgres'
+        name: Send Postgres's values through tokio-postgres
+        run: |
+          node rust/matrix/matrix.ts postgres --tokio-postgres
+          node rust/matrix/matrix.ts postgres --tokio-postgres --chrono
+      - if: matrix.database == 'sqlserver'
+        name: Send SQL Server's values through tiberius
+        env:
+          SQLSERVER_CONTAINER: ${{ job.services.sqlserver.id }}
+        run: |
+          printf '#!/bin/sh\nexec docker exec -i -e SQLCMDPASSWORD="Rx-%s-pw" %s /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -f 65001 "$@"\n' "$GITHUB_RUN_ID" "$SQLSERVER_CONTAINER" > "$RUNNER_TEMP/sqlcmd"
+          chmod +x "$RUNNER_TEMP/sqlcmd"
+          SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts
+          SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts --chrono
+      - if: matrix.database == 'clickhouse'
+        name: Send ClickHouse's values through the clickhouse crate
+        run: |
+          node rust/matrix/clickhouse.ts
+          node rust/matrix/clickhouse.ts --chrono
       - if: always()
         run: sccache --show-stats
 
@@ -767,8 +825,8 @@ jobs:
   # with no warning, and the tests of the crates the change reaches run. sccache keeps each crate's and
   # each C file's object between runs, SQLite's included, which rust-cache does not keep, since they
   # are the workspace's own.
-  # In parts side by side, each on a runner of its own: the crates' tests, the build with no warning and the
-  # demos; and the migrations' tests (engine/migrate/tests), where a change reaches them, as their scenarios and
+  # In parts side by side, each on a runner of its own: the build with no warning and the crates' tests; the
+  # Rust demos; and the migrations' tests (engine/migrate/tests), where a change reaches them, as their scenarios and
   # their diff corpus, each in two halves, and the rest, since cargo runs a crate's test files one after another.
   engine:
     needs: scope
@@ -783,7 +841,7 @@ jobs:
     # The migrations' tests build schemas on these and skip each database whose URL is unset, and the Rust
     # demos read pgvector's vectors from the Postgres; their Turso scenarios start a libSQL server each, the
     # sqld that REYLO_TEST_SQLD names. The editor server's ClickHouse test (engine/cli/tests/lsp.rs) runs on
-    # the ClickHouse, which only the crates' part starts.
+    # the ClickHouse, which only the crates' part and the demos' start.
     services:
       postgres:
         image: pgvector/pgvector:pg18
@@ -837,7 +895,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       clickhouse:
-        image: ${{ matrix.part == 'crates' && 'clickhouse/clickhouse-server:26.8' || '' }}
+        image: ${{ (matrix.part == 'crates' || matrix.part == 'demos') && 'clickhouse/clickhouse-server:26.8' || '' }}
         env:
           CLICKHOUSE_PASSWORD: reylo
         ports:
@@ -881,6 +939,8 @@ jobs:
           # Generated queries, with and without the migration macro.
           cargo check -p reylo --no-default-features --features sqlx_0_9,postgres,migrate 2>&1 | tee -a "$RUNNER_TEMP/build.log"
           cargo check -p reylo --no-default-features --features sqlx_0_9,postgres 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+          # Without sqlx.
+          cargo check -p reylo --no-default-features --features tokio_postgres_0_7,macros,migrate 2>&1 | tee -a "$RUNNER_TEMP/build.log"
           ! grep -E '^warning' "$RUNNER_TEMP/build.log"
       # The migrations' init writes its baseline with pg_dump, which refuses a server newer than itself, and
       # the runner's own is older than the service's Postgres 18. Its directory goes first on the PATH, since
@@ -937,13 +997,23 @@ jobs:
           PART: ${{ matrix.part }}
           REYLO_TEST_PG_OLDER: ${{ startsWith(matrix.part, 'diff') && 'postgres://postgres@127.0.0.1:25436/postgres' || '' }}
         run: .github/scripts/test-shard.sh reylo-migrate "${PART%-*}" "${PART##*-}" 2
+      # The Node that runs the demos' TypeScript check (rust-filter-errors.ts).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.part == 'demos'
+        with:
+          node-version: "24"
       # Each demo's statements typed by the macro as it compiles, and the modules reylo generate and
       # reylo-build write, built and run, on these servers: the engine's every change reaches them.
       - name: Build and run the Rust crate's demos
-        if: matrix.part == 'crates'
+        if: matrix.part == 'demos'
         env:
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
-        run: .github/scripts/rust-demos.sh
+          SQLSERVER_CONTAINER: ${{ job.services.sqlserver.id }}
+          CLICKHOUSE_CONTAINER: ${{ job.services.clickhouse.id }}
+        # The script runs the workspace's own binary.
+        run: |
+          cargo build -q -p reylo-cli
+          .github/scripts/rust-demos.sh
       - if: always()
         run: sccache --show-stats
 

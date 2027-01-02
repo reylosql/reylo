@@ -37,6 +37,9 @@ members = [
   "rust/demo-docs",
   "rust/demo-codegen",
   "rust/demo-jiff",
+  "rust/demo-tokio-postgres",
+  "rust/demo-tiberius",
+  "rust/demo-clickhouse",
 ]
 
 # reylo's version, which the engine reports on ping and the npm package `reylo` must equal, and every

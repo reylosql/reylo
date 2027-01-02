@@ -71,7 +71,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "better-sqlite3": [19700, 8700],
   "bun-sql": [34300, 14400],
   "bun-sqlite": [19700, 8700],
-  "clickhouse": [40400, 15900],
+  "clickhouse": [42000, 16700],
   "d1": [22100, 9600],
   "drizzle": [16900, 7700],
   "durable-objects": [19500, 8600],
@@ -80,7 +80,8 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "libsql": [22900, 9900],
   "mariadb": [20800, 9100],
   "mariadb-hyperdrive": [23400, 10300],
-  "mssql": [24900, 10800],
+  // With what reads the type beside a clause's value.
+  "mssql": [35300, 14600],
   "mysql2": [21100, 9400],
   "mysql2-hyperdrive": [23700, 10400],
   "neon": [16600, 7400],

@@ -68,7 +68,7 @@ export type QueryDefinition<D extends Dialect = Dialect> = {
   /** Whether the statement's ORDER BY orders its rows totally: the Standard Query's `ordered`. */
   ordered?: boolean;
   /** What about the statement a query around it would undo or could not take (an ORDER BY or a LIMIT at its end, a locking clause, a WITH that writes), which clauses refuse (src/clauses-core.ts). */
-  outer?: { readonly order?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true; readonly end?: number };
+  outer?: { readonly order?: true; readonly picks?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true; readonly end?: number; readonly with?: number };
   /** The columns that hold a family `js.codecs` gives another type, by name, each with where in its value the codecs stand (src/codecs.ts). */
   codecs?: Readonly<Record<string, Plan>>;
   /** The classes the codecs build values with (`decimal`, the class of `js.codecs.decimal`'s library). */

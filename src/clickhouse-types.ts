@@ -205,6 +205,31 @@ export function parseType(text: string): Named | undefined {
   return named !== undefined && p.i === text.length ? named : undefined;
 }
 
+/** Each name ClickHouse reads a type by in any case, and the type's own (`system.data_type_families`), a colon after each of the server's own names it reads in any case too. */
+const NAMES = "Bool:boolean Date: Date32: DateTime:timestamp,datetime32 DateTime64: Decimal:dec,fixed,numeric Decimal32: Decimal64: Decimal128: Decimal256: Enum8=enum FixedString=binary Float32=float,real,single Float64=double,doubleprecision IPv4=inet4 IPv6=inet6 Int8=byte,int1,tinyint Int16=smallint Int32=int,integer,mediumint Int64=bigint,signed UInt8=int1unsigned,tinyintunsigned UInt16=smallintunsigned,year UInt32=integerunsigned,intunsigned,mediumintunsigned UInt64=bigintunsigned,bit,set,unsigned String=binaryvarying,blob,bytea,char,character,charactervarying,charvarying,clob,longblob,longtext,mediumblob,mediumtext,nchar,ncharvarying,nvarchar,text,tinyblob,tinytext,varbinary,varchar,varchar2";
+let named: Map<string, string> | undefined;
+function ownName(name: string): string {
+  if (!named) {
+    named = new Map();
+    for (const names of NAMES.split(" ")) {
+      const [, own = "", also, others = ""] = /^(\w+)([:=])(.*)$/.exec(names)!;
+      for (const other of [...(also === ":" ? [own.toLowerCase()] : []), ...others.split(",")]) named.set(other, own);
+    }
+  }
+  return named.get(name.toLowerCase()) ?? name;
+}
+
+/** The type a parameter's text names, under ClickHouse's own names where it is written by another (`int`, `varchar(20)`, `Enum('a', 'b')`), as the server reads it. */
+export function ownType(text: string): Named | undefined {
+  const own = ({ name, args }: Named): Named => {
+    const known = ownName(name);
+    if (known !== name && /^(?:U?Int|Float|String)/.test(known)) return { name: known, args: [] };
+    return { name: known, args: args.map((a, i): Arg => ("type" in a ? { type: own(a.type) } : "member" in a ? { member: a.member, of: own(a.of) } : "text" in a && known.startsWith("Enum") ? { label: a.text, value: i + 1 } : a)) };
+  };
+  const type = parseType(text.replace(/^\s*(\w+)\s+(precision|varying|unsigned)\b/i, "$1$2"));
+  return type && own(type);
+}
+
 /** The escape ClickHouse writes in quotes for each character it escapes. */
 const ESCAPE_OF: Readonly<Record<string, string>> = { "\0": "\\0", "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r", "\\": "\\\\" };
 

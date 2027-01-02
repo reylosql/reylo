@@ -1,4 +1,4 @@
-76 exact, 21 refused, 0 wrong, 10 writes of a value whose read is refused
+116 exact, 21 refused, 0 wrong, 24 writes of a value whose read is refused
 
 refused | blob | every value | SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB | json
 refused | uuid_bytes | every value | SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB | json

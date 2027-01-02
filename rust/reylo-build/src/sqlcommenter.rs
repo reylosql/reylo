@@ -5,9 +5,8 @@
 use crate::Dialect;
 use std::fmt::Write as _;
 
-/// `sql` with a comment naming `source`: at its end, before a closing semicolon, and on SQLite at its start, since
-/// SQLite names a column with no alias after its text, a comment that follows it included.
-pub(crate) fn tagged(sql: &str, source: &str, dialect: Dialect) -> String {
+/// The comment that names `source`.
+pub(crate) fn comment(source: &str) -> String {
     let mut tag = String::from("/*file='");
     // As JavaScript's encodeURIComponent has it, and a quote escaped.
     for byte in source.bytes() {
@@ -18,7 +17,15 @@ pub(crate) fn tagged(sql: &str, source: &str, dialect: Dialect) -> String {
         }
     }
     tag.push_str("'*/");
-    if dialect == Dialect::Sqlite {
+    tag
+}
+
+/// `sql` with a comment naming `source`: at its end, before a closing semicolon, and on SQLite and ClickHouse at its
+/// start. SQLite names a column with no alias after its text, a comment that follows it included, and ClickHouse reads
+/// what follows an insert's `values` as its rows.
+pub(crate) fn tagged(sql: &str, source: &str, dialect: Dialect) -> String {
+    let tag = comment(source);
+    if matches!(dialect, Dialect::Sqlite | Dialect::Clickhouse) {
         return format!("{tag} {sql}");
     }
     let body = sql.trim_end_matches([' ', '\t', '\n', '\r', '\x0c', '\x0b', ';']);
@@ -40,6 +47,7 @@ mod tests {
             ("select 1 ;\n", Dialect::Mysql, "select 1 /*file='src%2Fit\\'s%20é.sql'*/;"),
             ("select 1 -- one", Dialect::Postgres, "select 1 -- one\n/*file='src%2Fit\\'s%20é.sql'*/"),
             ("select 1 + 1", Dialect::Sqlite, "/*file='src%2Fit\\'s%20é.sql'*/ select 1 + 1"),
+            ("insert into t values (1)", Dialect::Clickhouse, "/*file='src%2Fit\\'s%20é.sql'*/ insert into t values (1)"),
         ] {
             assert_eq!(tagged(sql, "src/it's é.sql", dialect), sent.replace('é', "%C3%A9"));
         }

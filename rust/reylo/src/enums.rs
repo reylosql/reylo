@@ -12,7 +12,7 @@
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not one of Reylo's enums",
     label = "a database enum's value goes here",
-    note = "write `#[reylo::reflect(\"<schema>.<type>\")]` on `{Self}`, or name the column in a partial `pub struct Row {{ … }}` in the query's module, which matches the enum's variants by name"
+    note = "write `#[reylo::reflect(\"<schema>.<type>\")]` on `{Self}`; to read a column alone, name it in a partial `pub struct Row {{ … }}` in the query's module, which matches the enum's variants by name"
 )]
 pub trait Enum: Copy + 'static {
     /// Which enums a value casts into, as a type. For a Postgres enum type, [`EnumId`] of a hash of

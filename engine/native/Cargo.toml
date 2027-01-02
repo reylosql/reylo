@@ -21,6 +21,8 @@ sqlserver = ["dep:reylo-engine-sqlserver", "dep:tiberius", "dep:futures-io", "de
 # ClickHouse is reached over its HTTP interface, with the client the `reylo` binary already fetches
 # with, and its TLS: rustls over ring, checked against Mozilla's roots.
 clickhouse = ["dep:reylo-engine-clickhouse", "dep:ureq"]
+# A Rust crate's own manifest, which says the driver its queries run on and the crates its types are of.
+manifest = ["dep:toml"]
 # TLS over rustls, for the databases a URL reaches over the network.
 tls = ["dep:rustls", "dep:rustls-pki-types", "dep:rustls-platform-verifier", "dep:webpki-roots"]
 
@@ -61,6 +63,7 @@ reylo-engine-sqlserver = { workspace = true, optional = true }
 reylo-engine-clickhouse = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"], optional = true }
 tokio = { version = "1", features = ["rt", "io-std", "io-util", "net", "sync", "time"] }
 # `with-serde_json-1`: a `json` or `jsonb` column reads as its value, as the answers of the server-side
 # extension come back.

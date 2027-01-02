@@ -21,6 +21,7 @@ use crate::host::{as_str, Host, Lazy};
 use crate::lex::{self, Lexed, Style, Target};
 use crate::types::Described;
 use reylo_engine_core::analysis::ResultTarget;
+use reylo_engine_core::api::Outer;
 use reylo_engine_core::host::as_bool;
 use reylo_engine_core::literal::Held;
 use reylo_engine_core::types::{Cardinality, StatementKind, Type};
@@ -355,7 +356,10 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         unique: Vec::new(),
         order: Vec::new(),
         ordered: false,
-        outer: None,
+        outer: match statements.as_deref() {
+            Some([Statement::Query(q)]) if !crate::batch::hinted(&rewritten.sql) => outer(q),
+            _ => None,
+        },
         value: false,
         rewritten,
         sql_mode: None,
@@ -535,6 +539,19 @@ fn go_line(sql: &str, lexed: &Lexed) -> Option<usize> {
         }
     }
     None
+}
+
+/// What about a query a query written around it would undo or could not take: its outermost ORDER BY, and its TOP,
+/// OFFSET or FETCH. None for one no query around it takes: one that ends with FOR JSON or FOR XML, or a write a WITH leads.
+fn outer(q: &Query) -> Option<Outer> {
+    let own = Outer { order: q.order_by.is_some(), limit: q.limit_clause.is_some() || q.fetch.is_some(), ..Outer::default() };
+    match q.body.as_ref() {
+        _ if q.for_clause.is_some() => None,
+        SetExpr::Select(select) => Some(Outer { limit: own.limit || select.top.is_some(), ..own }),
+        SetExpr::Query(inner) => outer(inner).map(|inner| Outer { order: own.order || inner.order, limit: own.limit || inner.limit, ..own }),
+        SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => None,
+        SetExpr::SetOperation { .. } | SetExpr::Values(_) | SetExpr::Table(_) => Some(own),
+    }
 }
 
 /// The kind of statement the tree is: a write's, WITH-led or not ([`write`]).

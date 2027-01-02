@@ -44,8 +44,8 @@ pub fn nest<T, U>(list: Vec<Nested<T>>, to: &mut impl FnMut(T) -> U) -> Vec<Nest
 
 /// [`nest`], of values borrowed.
 #[doc(hidden)]
-pub fn nest_ref<T, U>(list: &[Nested<T>], to: &mut impl FnMut(&T) -> U) -> Vec<Nested<U>> {
-    let one = |value: &_| match value {
+pub fn nest_ref<'a, T, U>(list: &'a [Nested<T>], to: &mut impl FnMut(&'a T) -> U) -> Vec<Nested<U>> {
+    let one = |value: &'a _| match value {
         Nested::List(list) => Nested::List(nest_ref(list, to)),
         Nested::Item(value) => Nested::Item(to(value)),
     };
@@ -147,12 +147,9 @@ pub use postgres::{BindNested, PgNested, PgOptNested};
 #[cfg(feature = "postgres")]
 mod postgres {
     use super::{Lists, Nested};
-    use crate::pg_binary::{decode_pg_array, encode_pg_len_prefixed, unwrap_domain, PgBinary};
-    use crate::row_order::{read_row, PgFields};
-    use crate::sqlx::encode::IsNull;
-    use crate::sqlx::error::BoxDynError;
-    use crate::sqlx::postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef, Postgres};
-    use crate::sqlx::{Decode, Encode, Type, ValueRef};
+    use crate::pg_binary::{decode_pg_array, write_with_len, PgBinary, PgType, PgWrite};
+    use crate::row_order::PgFields;
+    use crate::BoxError as BoxDynError;
     use std::marker::PhantomData;
 
     /// Reads an array whose elements are never NULL, each a `T`. `E` is the type sqlx knows an element by, which
@@ -192,54 +189,9 @@ mod postgres {
         }
     }
 
-    /// Whether `ty` is an array of what `E` is, each through its domains.
-    fn holds<E: Type<Postgres>>(ty: &PgTypeInfo) -> bool {
-        matches!(unwrap_domain(ty).kind(), PgTypeKind::Array(element) if E::compatible(unwrap_domain(element)))
-    }
-
-    fn decode<T: PgBinary>(value: PgValueRef<'_>) -> Result<T, BoxDynError> {
-        match (value.format(), T::FIELDS) {
-            (PgValueFormat::Binary, Some(fields)) => read_row(&value.type_info(), fields, value.as_bytes()?),
-            (PgValueFormat::Binary, None) => T::decode_pg_binary(value.as_bytes()?, 0),
-            // sqlx reads one only of a statement sent with no parameters bound, which Reylo sends none of.
-            (PgValueFormat::Text, _) => Err("an array of any number of dimensions is read in Postgres's binary form alone".into()),
-        }
-    }
-
-    macro_rules! column {
-        ($($wrapper:ident),*) => {$(
-            impl<T, E: Type<Postgres>> Type<Postgres> for $wrapper<T, E> {
-                fn type_info() -> PgTypeInfo {
-                    PgTypeInfo::with_name("anyarray")
-                }
-
-                fn compatible(ty: &PgTypeInfo) -> bool {
-                    holds::<E>(ty)
-                }
-            }
-
-            impl<'r, T: PgBinary, E> Decode<'r, Postgres> for $wrapper<T, E> {
-                fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-                    decode(value)
-                }
-            }
-        )*};
-    }
-    column!(PgNested, PgOptNested);
-
     /// Binds an array of any number of dimensions, each value a `T`.
     #[doc(hidden)]
     pub struct BindNested<T>(pub Vec<Nested<T>>);
-
-    impl<T: PgHasArrayType> Type<Postgres> for BindNested<T> {
-        fn type_info() -> PgTypeInfo {
-            T::array_type_info()
-        }
-
-        fn compatible(ty: &PgTypeInfo) -> bool {
-            T::array_compatible(ty)
-        }
-    }
 
     fn values<'a, T>(list: &'a [Nested<T>], each: &mut impl FnMut(&'a T) -> Result<(), BoxDynError>) -> Result<(), BoxDynError> {
         list.iter().try_for_each(|value| match value {
@@ -248,25 +200,97 @@ mod postgres {
         })
     }
 
-    impl<'q, T: Encode<'q, Postgres> + Type<Postgres>> Encode<'q, Postgres> for BindNested<T> {
-        fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+    impl<T: PgWrite> PgWrite for BindNested<T> {
+        fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
             let dimensions = self.0.dimensions()?;
-            let start = buf.len();
-            // An empty array as sqlx writes one, whose elements' type it may have yet to look up by name: how
-            // many dimensions, whether an element is NULL, that type, and the one dimension's length and first index.
-            let none: &[T] = &[];
-            let _ = none.encode_by_ref(buf)?;
-            if dimensions.contains(&0) {
-                return Ok(IsNull::No);
+            let mut nulls = false;
+            values(&self.0, &mut |value: &T| { nulls |= value.is_null(); Ok(()) })?;
+            let count = if dimensions.contains(&0) { 0 } else { dimensions.len() };
+            out.extend_from_slice(&i32::try_from(count)?.to_be_bytes());
+            out.extend_from_slice(&i32::from(nulls).to_be_bytes());
+            out.extend_from_slice(&ty.element.to_be_bytes());
+            for length in &dimensions[..count] {
+                out.extend_from_slice(&i32::try_from(*length)?.to_be_bytes());
+                out.extend_from_slice(&1i32.to_be_bytes());
             }
-            buf[start..start + 4].copy_from_slice(&i32::try_from(dimensions.len())?.to_be_bytes());
-            buf.truncate(start + 12);
-            for length in dimensions {
-                buf.extend_from_slice(&i32::try_from(length)?.to_be_bytes());
-                buf.extend_from_slice(&1i32.to_be_bytes());
+            values(&self.0, &mut |value| write_with_len(value, PgType::of(ty.element), out))
+        }
+    }
+
+    #[cfg(feature = "_sqlx")]
+    mod on_sqlx {
+        use super::{values, BindNested, BoxDynError, Lists, PgBinary, PgNested, PgOptNested};
+        use crate::pg_binary::{encode_pg_len_prefixed, unwrap_domain};
+        use crate::row_order::read_row;
+        use crate::sqlx::encode::IsNull;
+        use crate::sqlx::postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef, Postgres};
+        use crate::sqlx::{Decode, Encode, Type, ValueRef};
+
+        /// Whether `ty` is an array of what `E` is, each through its domains.
+        fn holds<E: Type<Postgres>>(ty: &PgTypeInfo) -> bool {
+            matches!(unwrap_domain(ty).kind(), PgTypeKind::Array(element) if E::compatible(unwrap_domain(element)))
+        }
+
+        fn decode<T: PgBinary>(value: PgValueRef<'_>) -> Result<T, BoxDynError> {
+            match (value.format(), T::FIELDS) {
+                (PgValueFormat::Binary, Some(fields)) => read_row(&value.type_info(), fields, value.as_bytes()?),
+                (PgValueFormat::Binary, None) => T::decode_pg_binary(value.as_bytes()?, 0),
+                // sqlx reads one only of a statement sent with no parameters bound, which Reylo sends none of.
+                (PgValueFormat::Text, _) => Err("an array of any number of dimensions is read in Postgres's binary form alone".into()),
             }
-            values(&self.0, &mut |value| encode_pg_len_prefixed(value, buf))?;
-            Ok(IsNull::No)
+        }
+
+        macro_rules! column {
+            ($($wrapper:ident),*) => {$(
+                impl<T, E: Type<Postgres>> Type<Postgres> for $wrapper<T, E> {
+                    fn type_info() -> PgTypeInfo {
+                        PgTypeInfo::with_name("anyarray")
+                    }
+
+                    fn compatible(ty: &PgTypeInfo) -> bool {
+                        holds::<E>(ty)
+                    }
+                }
+
+                impl<'r, T: PgBinary, E> Decode<'r, Postgres> for $wrapper<T, E> {
+                    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+                        decode(value)
+                    }
+                }
+            )*};
+        }
+        column!(PgNested, PgOptNested);
+
+        impl<T: PgHasArrayType> Type<Postgres> for BindNested<T> {
+            fn type_info() -> PgTypeInfo {
+                T::array_type_info()
+            }
+
+            fn compatible(ty: &PgTypeInfo) -> bool {
+                T::array_compatible(ty)
+            }
+        }
+
+        impl<'q, T: Encode<'q, Postgres> + Type<Postgres>> Encode<'q, Postgres> for BindNested<T> {
+            fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+                let dimensions = self.0.dimensions()?;
+                let start = buf.len();
+                // An empty array as sqlx writes one, whose elements' type it may have yet to look up by name: how
+                // many dimensions, whether an element is NULL, that type, and the one dimension's length and first index.
+                let none: &[T] = &[];
+                let _ = none.encode_by_ref(buf)?;
+                if dimensions.contains(&0) {
+                    return Ok(IsNull::No);
+                }
+                buf[start..start + 4].copy_from_slice(&i32::try_from(dimensions.len())?.to_be_bytes());
+                buf.truncate(start + 12);
+                for length in dimensions {
+                    buf.extend_from_slice(&i32::try_from(length)?.to_be_bytes());
+                    buf.extend_from_slice(&1i32.to_be_bytes());
+                }
+                values(&self.0, &mut |value| encode_pg_len_prefixed(value, buf))?;
+                Ok(IsNull::No)
+            }
         }
     }
 
@@ -275,9 +299,21 @@ mod postgres {
         use super::*;
         use Nested::{Item, List};
 
+        /// On tokio-postgres, and on sqlx, which writes the same but for an empty array, of one dimension there.
         fn sent(list: Vec<Nested<i32>>) -> Result<Vec<u8>, String> {
-            let mut buf = PgArgumentBuffer::default();
-            BindNested(list).encode_by_ref(&mut buf).map(|_| buf.to_vec()).map_err(|e| e.to_string())
+            let mut out = Vec::new();
+            let written = BindNested(list.clone()).write_pg(PgType::array(1007, 23), &mut out).map(|_| out).map_err(|e| e.to_string());
+            #[cfg(feature = "_sqlx")]
+            {
+                use crate::sqlx::Encode;
+                let mut buf = crate::sqlx::postgres::PgArgumentBuffer::default();
+                let bound = BindNested(list).encode_by_ref(&mut buf).map(|_| buf.to_vec()).map_err(|e| e.to_string());
+                match (&written, &bound) {
+                    (Ok(written), Ok(bound)) if written[..4] == [0; 4] => assert!(PgNested::<i32, i32>::decode_pg_binary(bound, 0).unwrap().0.is_empty()),
+                    _ => assert_eq!(written, bound),
+                }
+            }
+            written
         }
 
         #[test]

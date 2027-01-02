@@ -7,6 +7,8 @@
 #
 # REYLO_TEST_PG and REYLO_TEST_MYSQL name the servers, as for the migrations' tests. The MySQL schema
 # is loaded with the client in MYSQL_CONTAINER, the service's container, else the mysql on the PATH.
+# SQL Server's demo runs where SQLSERVER_CONTAINER names the container REYLO_TEST_SQLSERVER reaches, and
+# ClickHouse's where CLICKHOUSE_CONTAINER names REYLO_TEST_CLICKHOUSE's.
 # The reylo binary is the workspace's debug build, target/debug/reylo.
 set -euo pipefail
 pg=${REYLO_TEST_PG:?REYLO_TEST_PG names the Postgres server}
@@ -116,6 +118,42 @@ fi
 grep -q 'DateTime<Utc>' "$jiff_picks/error" || { cat "$jiff_picks/error"; exit 1; }
 rm -rf "$jiff_picks"
 echo '::endgroup::'
+echo '::group::demo-tokio-postgres, on Postgres'
+psql "$pg" -q -c 'drop database if exists rust_tokio' -c 'drop role if exists demo_app' -c 'create database rust_tokio'
+psql "$server/rust_tokio" -v ON_ERROR_STOP=1 -q -f rust/demo-tokio-postgres/schema.sql
+DATABASE_URL="$server/rust_tokio" cargo run -q -p demo-tokio-postgres --features live
+# With sqlx on too, whose queries the crate has beside these.
+DATABASE_URL="$server/rust_tokio" cargo run -q -p demo-tokio-postgres --features live,both
+echo '::endgroup::'
+echo '::group::the driver each kind of crate runs on'
+DATABASE_URL="$server/rust_tokio" "$(dirname "$0")/rust-drivers-check.sh"
+echo '::endgroup::'
+if [ -n "${SQLSERVER_CONTAINER:-}" ]; then
+  echo '::group::demo-tiberius, on SQL Server'
+  sqlserver=${REYLO_TEST_SQLSERVER:?REYLO_TEST_SQLSERVER names the SQL Server server}
+  sqlcmd() {
+    docker exec -i -e SQLCMDPASSWORD="$(sed -E 's#^[a-z]+://[^:]+:([^@]+)@.*#\1#' <<<"$sqlserver")" "$SQLSERVER_CONTAINER" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -b -I -f 65001 "$@"
+  }
+  sqlcmd -Q 'drop database if exists rust_tiberius; create database rust_tiberius'
+  sqlcmd -d rust_tiberius < rust/demo-tiberius/schema.sql > /dev/null
+  DATABASE_URL="${sqlserver/\/master/\/rust_tiberius}" cargo run -q -p demo-tiberius --features live
+  echo '::endgroup::'
+else
+  echo 'demo-tiberius was not run: SQLSERVER_CONTAINER names no SQL Server container'
+fi
+if [ -n "${CLICKHOUSE_CONTAINER:-}" ]; then
+  echo '::group::demo-clickhouse, on ClickHouse'
+  clickhouse=${REYLO_TEST_CLICKHOUSE:?REYLO_TEST_CLICKHOUSE names the ClickHouse server}
+  login=${clickhouse#http://}
+  login=${login%@*}
+  client() { docker exec -i -e CLICKHOUSE_PASSWORD="${login#*:}" "$CLICKHOUSE_CONTAINER" clickhouse-client --user "${login%%:*}" --multiquery "$@"; }
+  client <<<'drop database if exists rust_clickhouse; create database rust_clickhouse'
+  client -d rust_clickhouse < rust/demo-clickhouse/schema.sql
+  DATABASE_URL="clickhouse+$clickhouse/rust_clickhouse" cargo run -q -p demo-clickhouse --features live
+  echo '::endgroup::'
+else
+  echo 'demo-clickhouse was not run: CLICKHOUSE_CONTAINER names no ClickHouse container'
+fi
 echo '::group::demo-sqlite, on SQLite'
 DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live --bin demo-sqlite
 # Two databases in one crate: a folder's own .reylo.yaml names the one its statements are typed from.
@@ -227,6 +265,16 @@ if grep -q 'panicked' "${RUNNER_TEMP:-/tmp}/build-script.log"; then
   echo '::error::the build script panicked'
   exit 1
 fi
+echo '::endgroup::'
+
+echo '::group::a filter its database refuses, and each other wrong one, fails the build where it is written'
+filter_errors() { DATABASE_URL="$2" node .github/scripts/rust-filter-errors.ts "$1"; }
+filter_errors demo-reylo "$server/rust_demo"
+filter_errors demo-tokio-postgres "$server/rust_tokio"
+filter_errors demo-mysql "$mysql/rust_demo"
+filter_errors demo-sqlite sqlite:demo.db
+if [ -n "${SQLSERVER_CONTAINER:-}" ]; then filter_errors demo-tiberius "${sqlserver/\/master/\/rust_tiberius}"; fi
+if [ -n "${CLICKHOUSE_CONTAINER:-}" ]; then filter_errors demo-clickhouse "clickhouse+$clickhouse/rust_clickhouse"; fi
 echo '::endgroup::'
 
 echo '::group::inline SQL and argument errors point at the literal and the expression'

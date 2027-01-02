@@ -6,7 +6,7 @@
 #    the tarballs of the others, so a crate that reads a file its package doesn't carry, or names
 #    a dependency crates.io can't resolve, fails here rather than for whoever installs it.
 # 2. New projects depend on the packed crates by version alone: queries typed as the crate builds
-#    on sqlx 0.9 and 0.8, then modules generated separately, with and without migrations. Each
+#    on sqlx 0.9 and 0.8 and on tokio-postgres, the run time on tiberius and on the clickhouse crate, then modules generated separately, with and without migrations. Each
 #    builds outside the workspace so no other member's features can affect it.
 #
 # REYLO_TEST_PG names the Postgres server, and REYLO_TEST_MYSQL the MySQL one, whose schema is loaded
@@ -446,6 +446,97 @@ mysql_client -e 'drop database if exists reylo_fresh_sqlx08; create database rey
 mysql_client reylo_fresh_sqlx08 < "$project/schema.sql"
 echo '::group::a new project on sqlx 0.8 and MySQL'
 (cd "$project" && DATABASE_URL="$mysql/reylo_fresh_sqlx08" MIGRATE_URL="$mysql/reylo_fresh_sqlx08_migrate" cargo run -q)
+echo '::endgroup::'
+
+# --- tokio-postgres, with no sqlx in the project ---------------------------------------------------
+project="$projects/fresh-tokio"
+mkdir -p "$project/src"
+manifest fresh-tokio '[dependencies]
+reylo = { version = "='"$version"'", default-features = false, features = ["tokio_postgres_0_7", "macros", "migrate", "jiff"] }
+tokio-postgres = "0.7"
+jiff = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }' > "$project/Cargo.toml"
+cat > "$project/schema.sql" <<'EOF'
+create type mood as enum ('ok', 'sad');
+create table users (id int primary key, name text not null, mood mood not null, joined timestamptz not null);
+insert into users values (1, 'ada', 'ok', '2026-01-01 00:00:00+00'), (2, 'bob', 'sad', '2026-02-01 00:00:00+00');
+EOF
+migrations "$project" text
+cat > "$project/src/main.rs" <<'EOF'
+use reylo::{query, sql};
+use tokio_postgres::{Client, NoTls};
+
+#[sql("select id, name, mood, json_build_object('name', name) as card from users where mood = :mood and joined < :before order by id")]
+mod users_by_mood {}
+
+async fn connect(name: &str) -> Result<Client, tokio_postgres::Error> {
+    let (client, connection) = tokio_postgres::connect(&std::env::var(name).expect(name), NoTls).await?;
+    tokio::spawn(connection);
+    Ok(client)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let client = connect("DATABASE_URL").await?;
+    assert_eq!(query!("select name from users where id = $1", 1).run(&client).await?.expect("ada").name, "ada");
+    let before: jiff::Timestamp = "2026-06-01T00:00:00Z".parse()?;
+    let sad = users_by_mood::Query { mood: users_by_mood::Mood::Sad, before }.run(&client).await?.remove(0);
+    assert_eq!((sad.id, sad.mood, sad.card.name.as_str()), (2, users_by_mood::Mood::Sad, "bob"));
+
+    let mut fresh = connect("MIGRATE_URL").await?;
+    let ran = reylo::migrate!().run(&mut fresh).await?;
+    assert_eq!(ran, ["20260101000000_notes.sql", "20260102000000_hello.sql"]);
+    assert!(reylo::migrate!().status(&mut fresh).await?.is_current());
+    println!("a project on tokio-postgres built Reylo from its packages, ran its queries and migrated a database");
+    Ok(())
+}
+EOF
+psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists reylo_fresh_tokio' -c 'create database reylo_fresh_tokio' -c 'drop database if exists reylo_fresh_tokio_migrate' -c 'create database reylo_fresh_tokio_migrate'
+psql "$server/reylo_fresh_tokio" -v ON_ERROR_STOP=1 -q -f "$project/schema.sql"
+echo '::group::a new project on tokio-postgres'
+(cd "$project" && DATABASE_URL="$server/reylo_fresh_tokio" MIGRATE_URL="$server/reylo_fresh_tokio_migrate" cargo run -q)
+if (cd "$project" && cargo tree -q --locked -e normal,build --target all --prefix none --format '{p}') | grep '^sqlx'; then
+  echo 'a project on tokio-postgres builds sqlx' >&2
+  exit 1
+fi
+echo '::endgroup::'
+
+# --- tiberius, for SQL Server: this job has no server, so the project has the run time and no query --
+project="$projects/fresh-tiberius"
+mkdir -p "$project/src"
+manifest fresh-tiberius '[dependencies]
+reylo = { version = "='"$version"'", default-features = false, features = ["tiberius_0_13", "macros", "jiff"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio-util = { version = "0.7", features = ["compat"] }' > "$project/Cargo.toml"
+cat > "$project/src/main.rs" <<'EOF'
+use tokio_util::compat::Compat;
+
+fn runs_on<C: reylo::tiberius::Connection>() {}
+
+fn main() {
+    runs_on::<tiberius::Client<Compat<tokio::net::TcpStream>>>();
+    println!("a project on tiberius built Reylo from its packages");
+}
+EOF
+echo '::group::a new project on tiberius'
+(cd "$project" && cargo run -q)
+echo '::endgroup::'
+
+# --- The clickhouse crate, for ClickHouse: no server here either ------------------------------------
+project="$projects/fresh-clickhouse"
+mkdir -p "$project/src"
+manifest fresh-clickhouse '[dependencies]
+reylo = { version = "='"$version"'", default-features = false, features = ["clickhouse_0_15", "macros", "jiff"] }
+clickhouse = "0.15.3"' > "$project/Cargo.toml"
+cat > "$project/src/main.rs" <<'EOF'
+fn main() {
+    let _: reylo::clickhouse::Client = clickhouse::Client::default();
+    println!("a project on the clickhouse crate built Reylo from its packages");
+}
+EOF
+echo '::group::a new project on the clickhouse crate'
+(cd "$project" && cargo run -q)
 echo '::endgroup::'
 
 # --- Modules a generator wrote, with the macros off: no statement analyzed as the crate compiles ----

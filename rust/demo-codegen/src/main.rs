@@ -36,6 +36,16 @@ async fn main() -> Result<(), sqlx::Error> {
         reports::Mood::Sad => false,
     });
 
+    // A list of either file filters and sorts as one in an attribute does, in the scope that uses its module or not.
+    let members = reports::members::query!();
+    let sad = reports::members::filter!("mood = :mood", mood = same).run(&pool).await?;
+    assert_eq!(sad.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["bob"]);
+    assert_eq!(members.count().run(&pool).await?, 2);
+    use queries::members_by_name;
+    let members_by_name: members_by_name::List = members_by_name::query!(name = "%");
+    let first = members_by_name::order_by!("id desc").limit(1).run(&pool).await?;
+    assert_eq!(first[0].name, "bob");
+
     // ipnet's type, as the crate's reylo feature picks, which a build script reads from Cargo.
     use reylo::sqlx::types::ipnet::IpNet;
     let within: IpNet = "10.0.0.0/8".parse().expect("a network");

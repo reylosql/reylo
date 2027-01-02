@@ -1,6 +1,6 @@
 # Reylo
 
-Compile-time SQL type inference for Rust and sqlx. Write one-shot queries inline with `reylo::query!`, or attach `#[reylo::sql]` to a module for named, reusable query types:
+Compile-time SQL type inference for Rust, on sqlx, tokio-postgres, tiberius, or clickhouse. Write one-shot queries inline with `reylo::query!`, or attach `#[reylo::sql]` to a module for named, reusable query types:
 
 ```rust
 let id: i32 = 1;
@@ -15,13 +15,15 @@ pub mod get_user {}
 let user = get_user::Query { id: 1 }.run(&pool).await?;
 ```
 
-Reylo reads your SQL alongside your database catalog at compile time. Each query runs on your existing sqlx pool, connection, or transaction:
+Reylo reads your SQL alongside your database catalog at compile time. Each query runs on your existing sqlx pool, connection, or transaction, or on your driver's client:
 
 - **Nested JSON structs:** `json_build_object`, `json_agg`, and JSON Schema `CHECK` constraints become typed Rust structs instead of `serde_json::Value`.
 - **Inferred enums:** Postgres enums, `CHECK` lists, `CASE` expressions, and MySQL `ENUM` columns become Rust enums with type-checked `.cast()`.
 - **Inferred cardinality:** `.run()` returns `Row`, `Option<Row>`, `Vec<Row>`, or `u64` based on the query. An extra row fails with `reylo::UnexpectedRow`.
+- **Dynamic queries:** a list query's own `filter!` and `order_by!` add checked SQL to it at run time, with [`.limit()`, `.offset()`, and `.count()`](https://reylo.dev/docs/rust#dynamic-queries).
 - **SQL nullability:** tracks outer joins, `COALESCE`, `IS NOT NULL` predicates, aggregates, and `nullable(...)` parameters.
-- **Three databases:** supports Postgres, MySQL, and SQLite on sqlx 0.9, plus Postgres and MySQL on sqlx 0.8.
+- **Five databases:** Postgres, MySQL, and SQLite on sqlx 0.9 (Postgres and MySQL on 0.8 too), SQL Server on [tiberius](https://reylo.dev/docs/rust#tiberius), and ClickHouse on the [clickhouse](https://reylo.dev/docs/rust#clickhouse) crate.
+- **Your driver:** on Postgres, the macros run on [tokio-postgres](https://reylo.dev/docs/rust#tokio-postgres) in a crate that depends on it.
 
 ## Setup
 
@@ -37,7 +39,7 @@ Enable optional features for the databases and types your queries use:
 | Category | Features |
 | --- | --- |
 | Database | `postgres` (default), `mysql`, `sqlite` |
-| sqlx version | `sqlx_0_9` (default), `sqlx_0_8` |
+| Driver | `sqlx_0_9` (default), `sqlx_0_8`, `tokio_postgres_0_7`, `tiberius_0_13`, `clickhouse_0_15` |
 | Dates and UUIDs | `jiff`, `chrono`, `time`, `uuid` |
 | Decimals | `rust_decimal`, `bigdecimal` |
 | Network and bits | `ipnetwork`, `ipnet`, `mac_address`, `bit-vec` |
@@ -51,7 +53,7 @@ When your crate's `Cargo.toml` enables multiple date features, `jiff` takes prec
 cargo add jiff@1
 ```
 
-For [sqlx 0.8](https://reylo.dev/docs/rust#install), set `default-features = false` and enable `sqlx_0_8` alongside your database and `macros` features.
+For [sqlx 0.8](https://reylo.dev/docs/rust#install), set `default-features = false` and enable `sqlx_0_8` alongside your database and `macros` features. To use tokio-postgres without sqlx, do the same with `tokio_postgres_0_7`, which turns on `postgres`.
 
 Set `DATABASE_URL` to your development database (or put it in `.env`) and build. Analyses are cached in `reylo/.cache/` for offline rebuilds.
 
@@ -61,9 +63,10 @@ To keep SQL in `.sql` files instead of inline strings, generate one Rust module 
 
 ```sh
 reylo generate:rust-sqlx --out src/queries.rs
+reylo generate:rust-tokio-postgres --out src/queries.rs
 ```
 
-To generate into Cargo's `OUT_DIR` without committing generated files, call `reylo_build::rust_sqlx()` from `build.rs` with [`reylo-build`](https://crates.io/crates/reylo-build).
+To generate into Cargo's `OUT_DIR` without committing generated files, call `reylo_build::rust_sqlx()` or `reylo_build::rust_tokio_postgres()` from `build.rs` with [`reylo-build`](https://crates.io/crates/reylo-build).
 
 ## Migrations
 
@@ -71,6 +74,12 @@ With the default `migrate` feature, `reylo::migrate!()` embeds your project's mi
 
 ```rust
 let applied = reylo::migrate!().run(&pool).await?;
+```
+
+On tokio-postgres, pass your client:
+
+```rust
+let applied = reylo::migrate!().run(&mut client).await?;
 ```
 
 ## Documentation

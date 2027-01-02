@@ -14,7 +14,7 @@ cargo run                     # runs src/main.rs
 cargo test                    # 2 tests pass
 ```
 
-Running `cargo run` prints ada, the post it creates, and the admin's posts:
+Running `cargo run` prints ada, the post it creates, the admin's posts, and a search:
 
 ```text
 ada (admin) joined 2026-10-20T21:35:33.898012Z
@@ -22,6 +22,7 @@ created #3 From main.rs
 #1 Hello by ada
 #2 Again by ada
 #3 From main.rs by ada
+1 titled like "again", the newest Again
 ```
 
 Each run adds a post; `setup.sql` starts over. The test rolls its insert back.
@@ -33,6 +34,7 @@ Misspell a column in `src/queries.rs` and run `cargo check`: the error shows at 
 - In `Cargo.toml`, `reylo` has the `jiff` feature, which reads `timestamptz` as `jiff::Timestamp`. Its defaults are Postgres, sqlx 0.9 and the macros.
 - The `.env` file sets `DATABASE_URL`, which the macro reads as the crate compiles, and the app through `dotenvy`.
 - In `src/queries.rs`, each `#[reylo::sql]` fills its module with a `Query`, whose fields are the statement's parameters, and a `Row`. The query `get_user` returns an `Option<Row>`, `list_posts` a `Vec<Row>`, and `create_post`, an insert with `returning`, the `Row` it wrote.
+- The `search` function in `src/main.rs` filters, sorts and pages the `posts` query as it runs. The database checks each filter as the crate compiles.
 - The analyses are kept in `reylo/.cache/`, so a build with the database unreachable uses the last ones.
 
 ## In your own project

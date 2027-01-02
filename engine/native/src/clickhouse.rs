@@ -271,13 +271,19 @@ impl Session {
     }
 }
 
+/// What names this program's analyses in `reylo/.cache/` beside the statement and the schema
+/// ([`Program::fingerprint`]).
+pub fn cache_fingerprint() -> String {
+    crate::cache_fingerprint(crate::engines::clickhouse::FINGERPRINT, &[])
+}
+
 impl Program for Clickhouse {
     fn call(&self, request: &str) -> String {
         reylo_engine_core::api::call::<crate::engines::clickhouse::Clickhouse>(request)
     }
 
     fn fingerprint(&self) -> String {
-        crate::cache_fingerprint(crate::engines::clickhouse::FINGERPRINT, &[])
+        cache_fingerprint()
     }
 
     async fn serve_runs(&mut self, _: &[Value]) -> Option<Vec<Value>> {

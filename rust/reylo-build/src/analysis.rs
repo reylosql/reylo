@@ -25,10 +25,10 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver", feature = "clickhouse"))]
 use reylo_engine::Failure;
 #[cfg(feature = "postgres")]
 use reylo_engine::postgres::Driven;
@@ -85,6 +85,10 @@ static POSTGRES: Mutex<Option<Session<Driven, reylo_engine::clients::tokio_postg
 static MYSQL: Mutex<Option<Session<Mysql, reylo_engine::clients::mysql_async::Describe>>> = Mutex::new(None);
 #[cfg(feature = "sqlite")]
 static SQLITE: Mutex<Option<Session<Sqlite, reylo_engine::clients::rusqlite::Describe>>> = Mutex::new(None);
+#[cfg(feature = "sqlserver")]
+static SQLSERVER: Mutex<Option<Session<reylo_engine::sqlserver::Session, reylo_engine_core::api::NoDescribe>>> = Mutex::new(None);
+#[cfg(feature = "clickhouse")]
+static CLICKHOUSE: Mutex<Option<Session<reylo_engine::clickhouse::Session, reylo_engine_core::api::NoDescribe>>> = Mutex::new(None);
 /// How the file stood when its schema was read, which the schema is trusted no longer than. A file's
 /// session keeps that and no connection: one open on a file in WAL mode holds it
 /// shared, so one kept here would hold the app's database for as long as the compiler runs, and on
@@ -95,12 +99,12 @@ type Sqlite = reylo_engine::sqlite::Stands;
 /// settings those analyses hold from one to the next.
 #[cfg(feature = "mysql")]
 type Mysql = (mysql_async::Conn, reylo_engine::clients::mysql_async::Results);
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 /// The runtime the shared connections live on: its worker keeps a connection's task running
 /// between expansions.
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
 fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     if RUNTIME.get().is_none() {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| e.to_string())?;
@@ -161,6 +165,8 @@ impl Dialect {
             Dialect::Postgres => "postgres",
             Dialect::Sqlite => "sqlite",
             Dialect::Mysql => "mysql",
+            Dialect::Sqlserver => "sqlserver",
+            Dialect::Clickhouse => "clickhouse",
         }
     }
 
@@ -175,6 +181,10 @@ impl Dialect {
             Dialect::Sqlite => Some(reylo_engine::sqlite::cache_fingerprint().to_string()),
             #[cfg(feature = "mysql")]
             Dialect::Mysql => Some(reylo_engine::mysql::cache_fingerprint()),
+            #[cfg(feature = "sqlserver")]
+            Dialect::Sqlserver => Some(reylo_engine::sqlserver::cache_fingerprint()),
+            #[cfg(feature = "clickhouse")]
+            Dialect::Clickhouse => Some(reylo_engine::clickhouse::cache_fingerprint()),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -182,22 +192,30 @@ impl Dialect {
 
     /// The build's error for a database whose feature is off.
     fn off(self) -> String {
-        format!("the database URL names {}, and reylo's {} feature is off: turn it on in Cargo.toml, as `reylo = {{ version = \"…\", features = [\"{}\"] }}`", self.title(), self.name(), self.name())
+        // One with a driver of its own has that driver's.
+        let feature = match self {
+            Dialect::Sqlserver => "tiberius_0_13",
+            Dialect::Clickhouse => "clickhouse_0_15",
+            other => other.name(),
+        };
+        format!("the database URL names {}, and reylo's {feature} feature is off: turn it on in Cargo.toml, as `reylo = {{ version = \"…\", features = [\"{feature}\"] }}`", self.title())
     }
 
-    fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             Dialect::Postgres => "Postgres",
             Dialect::Sqlite => "SQLite",
             Dialect::Mysql => "MySQL",
+            Dialect::Sqlserver => "SQL Server",
+            Dialect::Clickhouse => "ClickHouse",
         }
     }
 
     /// The database the URL's scheme names, read as the type check reads it.
     fn of(url: &str) -> Result<Dialect, String> {
         match reylo_engine::project::dialect_of(url) {
-            Some(engine) => Dialect::of_engine(engine).map_err(|why| format!("{why}: type {}'s statements with the npm package `reylo`", engine.title())),
-            None => Err("cannot tell the database from the URL's scheme: reylo reads postgres://, postgresql://, mysql://, mariadb://, file: and sqlite: URLs".into()),
+            Some(engine) => Ok(Dialect::of_engine(engine)),
+            None => Err("cannot tell the database from the URL's scheme: reylo reads postgres://, postgresql://, mysql://, mariadb://, sqlserver://, mssql://, clickhouse+http://, clickhouse+https://, file: and sqlite: URLs".into()),
         }
     }
 }
@@ -262,6 +280,16 @@ fn recorded(project: &Arc<Found>, sql: &str, url: Option<&str>) -> Result<(Diale
             let mut guard = session(&MYSQL, &url, located.require_live);
             mysql(&located, &queries, sql, guard.as_mut().expect("made by session")).await
         })?,
+        #[cfg(feature = "sqlserver")]
+        Dialect::Sqlserver => runtime()?.block_on(async {
+            let mut guard = session(&SQLSERVER, &url, located.require_live);
+            sqlserver(&located, &queries, sql, guard.as_mut().expect("made by session")).await
+        })?,
+        #[cfg(feature = "clickhouse")]
+        Dialect::Clickhouse => {
+            let mut guard = session(&CLICKHOUSE, &url, located.require_live);
+            clickhouse(&located, &queries, sql, guard.as_mut().expect("made by session"))?
+        }
         #[allow(unreachable_patterns)]
         off => return Err(off.off().into()),
     };
@@ -644,6 +672,158 @@ async fn mysql_conn<'c>(conn: &'c mut Option<Mysql>, url: &str) -> Result<&'c mu
     Ok(conn.as_mut().expect("connected above"))
 }
 
+#[cfg(feature = "sqlserver")]
+async fn sqlserver(located: &Located, queries: &Path, sql: &str, session: &mut Session<reylo_engine::sqlserver::Session, reylo_engine_core::api::NoDescribe>) -> Result<Value, Unanalyzed> {
+    let statement = statement_key(Dialect::Sqlserver, sql).expect("the feature builds the engine");
+    let server = reylo_engine_core::url::sqlserver::Connection::parse(&session.url).map_err(|why| format!("cannot read the SQL Server connection ({}): {why}", located.source))?.name();
+    let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
+    let entry = read_entry(&own);
+    let (schema, destination) = match session.fresh(&own, entry.as_ref(), SystemTime::now()) {
+        Some(schema) => (schema, None),
+        None => (sqlserver_schema(session).await?, Some(own.as_path())),
+    };
+    let mut schema = match schema {
+        Ok(schema) => schema,
+        Err(why) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
+    };
+    if let Some(hit) = matching(destination, entry.as_ref(), reylo_engine::Dialect::Sqlserver, &schema.fingerprint) {
+        return Ok(hit);
+    }
+    for tries in 1.. {
+        let analysis = match sqlserver_conn(&mut session.conn, &session.url).await {
+            Ok(conn) => conn.analyze(sql).await,
+            Err(e) => Err(e),
+        };
+        let analysis = match analysis {
+            Ok(analysis) => analysis,
+            Err(failed) => {
+                // The connection may be what failed: the next statement opens a new one.
+                session.conn = None;
+                return match failed {
+                    Failure::Unreachable(why) => offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
+                    other => Err(Unanalyzed { unreachable: other.unreachable(), message: other.to_string() }),
+                };
+            }
+        };
+        let now = sqlserver_schema(session).await;
+        if matches!(now, Ok(Err(_))) {
+            // The database gone: the next statement tries it again, rather than a minute offline.
+            session.schema = None;
+        }
+        match moved(&schema, now, tries) {
+            Moved::No => return remember(&own, entry.as_ref(), Dialect::Sqlserver, Some(&schema.fingerprint), &analysis),
+            Moved::To(now) => schema = now,
+            Moved::Unknown => return remember(&own, entry.as_ref(), Dialect::Sqlserver, None, &analysis),
+        }
+    }
+    unreachable!("the loop returns")
+}
+
+/// The schema read now, which the session learns, or why the database could not be reached; the
+/// outer error is the build's.
+#[cfg(feature = "sqlserver")]
+async fn sqlserver_schema(session: &mut Session<reylo_engine::sqlserver::Session, reylo_engine_core::api::NoDescribe>) -> Result<Result<Schema, String>, Unanalyzed> {
+    let at = SystemTime::now();
+    // One opened now that fails says that the database can't be reached; an open one is opened again by the engine.
+    let read = match sqlserver_conn(&mut session.conn, &session.url).await {
+        Ok(conn) => conn.schema().await,
+        Err(e) => Err(e),
+    };
+    let schema = match read {
+        Ok(schema) => Ok(schema),
+        Err(Failure::Unreachable(why)) => Err(why),
+        Err(other) if other.unreachable() => return Err(Unanalyzed::unreachable(other.to_string())),
+        Err(other) => return Err(format!("the schema fingerprint failed: {other}").into()),
+    };
+    // The engine keeps its own answers, which describe the old schema too.
+    if let (Some((Ok(old), _)), Ok(new), Some(conn)) = (&session.schema, &schema, &mut session.conn) {
+        if old != new {
+            conn.forget();
+        }
+    }
+    session.learned(schema.clone(), at);
+    Ok(schema)
+}
+
+/// The session's connection, opened where there is none.
+#[cfg(feature = "sqlserver")]
+async fn sqlserver_conn<'c>(conn: &'c mut Option<reylo_engine::sqlserver::Session>, url: &str) -> Result<&'c mut reylo_engine::sqlserver::Session, Failure> {
+    if conn.is_none() {
+        *conn = Some(reylo_engine::sqlserver::Session::open(url).await?);
+    }
+    Ok(conn.as_mut().expect("connected above"))
+}
+
+/// ClickHouse's own engine says which schema it analyzed against, by each server that answered it, since a load
+/// balancer may send one request to a replica that hasn't the newest migration yet.
+#[cfg(feature = "clickhouse")]
+fn clickhouse(located: &Located, queries: &Path, sql: &str, session: &mut Session<reylo_engine::clickhouse::Session, reylo_engine_core::api::NoDescribe>) -> Result<Value, Unanalyzed> {
+    let statement = statement_key(Dialect::Clickhouse, sql).expect("the feature builds the engine");
+    let server = server(&session.url);
+    let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
+    let entry = read_entry(&own);
+    let (schema, destination) = match session.fresh(&own, entry.as_ref(), SystemTime::now()) {
+        Some(schema) => (schema, None),
+        None => (clickhouse_schema(session)?, Some(own.as_path())),
+    };
+    let mut schema = match schema {
+        Ok(schema) => schema,
+        Err(why) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
+    };
+    if let Some(hit) = matching(destination, entry.as_ref(), reylo_engine::Dialect::Clickhouse, &schema.fingerprint) {
+        return Ok(hit);
+    }
+    for tries in 1.. {
+        let (at, last) = (SystemTime::now(), tries >= ANALYSES);
+        let analyzed = clickhouse_conn(&mut session.conn, &session.url).and_then(|conn| conn.analyze_for(sql, Some(&schema.fingerprint)));
+        let (analysis, kept, after, again) = match analyzed {
+            Ok(analyzed) => analyzed,
+            Err(failed) => {
+                // The connection may be what failed: the next statement opens a new one.
+                session.conn = None;
+                return match failed {
+                    Failure::Unreachable(why) => offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
+                    other => Err(Unanalyzed { unreachable: other.unreachable(), message: other.to_string() }),
+                };
+            }
+        };
+        match after {
+            Some(fingerprint) if fingerprint != schema.fingerprint && !last => {
+                schema = Schema { fingerprint, stamp: None };
+                session.learned(Ok(schema.clone()), at);
+            }
+            _ if kept => return remember(&own, entry.as_ref(), Dialect::Clickhouse, Some(&schema.fingerprint), &analysis),
+            _ if again && !last => {}
+            _ => return remember(&own, entry.as_ref(), Dialect::Clickhouse, None, &analysis),
+        }
+    }
+    unreachable!("the loop returns")
+}
+
+/// The schema read now, which the session learns, or why the database could not be reached; the
+/// outer error is the build's.
+#[cfg(feature = "clickhouse")]
+fn clickhouse_schema(session: &mut Session<reylo_engine::clickhouse::Session, reylo_engine_core::api::NoDescribe>) -> Result<Result<Schema, String>, Unanalyzed> {
+    let at = SystemTime::now();
+    let schema = match clickhouse_conn(&mut session.conn, &session.url).and_then(|conn| conn.schema()) {
+        Ok(schema) => Ok(schema),
+        Err(Failure::Unreachable(why)) => Err(why),
+        Err(other) if other.unreachable() => return Err(Unanalyzed::unreachable(other.to_string())),
+        Err(other) => return Err(format!("the schema fingerprint failed: {other}").into()),
+    };
+    session.learned(schema.clone(), at);
+    Ok(schema)
+}
+
+/// The session's connection, opened where there is none.
+#[cfg(feature = "clickhouse")]
+fn clickhouse_conn<'c>(conn: &'c mut Option<reylo_engine::clickhouse::Session>, url: &str) -> Result<&'c mut reylo_engine::clickhouse::Session, Failure> {
+    if conn.is_none() {
+        *conn = Some(reylo_engine::clickhouse::Session::open(url)?);
+    }
+    Ok(conn.as_mut().expect("connected above"))
+}
+
 /// `session` is the file's, by the target its URL names, and `now` is when the statement is asked for.
 #[cfg(feature = "sqlite")]
 fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str, session: &mut Session<Sqlite, reylo_engine::clients::rusqlite::Describe>, now: SystemTime) -> Result<Value, Unanalyzed> {
@@ -718,7 +898,7 @@ fn offline(located: &Located, queries: &Path, statement: &str, server: &str, oth
 /// The entry a build with no URL reads: the first database's that types the statement, else the
 /// first's that refuses it.
 fn offline_any_dialect(queries: &Path, sql: &str) -> Option<(Dialect, Value)> {
-    [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql]
+    [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql, Dialect::Sqlserver, Dialect::Clickhouse]
         .into_iter()
         .filter_map(|dialect| Some((dialect, newest_entry(queries, &statement_key(dialect, sql)?)?)))
         .min_by_key(|(_, entry)| !rank(entry).0)
@@ -758,7 +938,8 @@ impl Located {
     fn cannot_connect(&self, url: &str, why: &str) -> String {
         match Dialect::of(url) {
             Ok(Dialect::Sqlite) => format!("cannot open the database {} ({}): {why}", reylo_engine::project::sqlite_path(url, &self.root).unwrap_or_default(), self.source),
-            Ok(Dialect::Postgres | Dialect::Mysql) | Err(_) => format!("cannot connect to the database at {} ({}): {why}", place(url), self.source),
+            Ok(Dialect::Sqlserver) => format!("cannot connect to the database at {} ({}): {why}", reylo_engine_core::url::sqlserver::shown(url), self.source),
+            Ok(Dialect::Postgres | Dialect::Mysql | Dialect::Clickhouse) | Err(_) => format!("cannot connect to the database at {} ({}): {why}", place(url), self.source),
         }
     }
 }
@@ -858,6 +1039,8 @@ fn remember(file: &Path, observed: Option<&Value>, dialect: Dialect, schema: Opt
         Dialect::Postgres => reylo_engine::Dialect::Postgres,
         Dialect::Mysql => reylo_engine::Dialect::Mysql,
         Dialect::Sqlite => reylo_engine::Dialect::Sqlite,
+        Dialect::Sqlserver => reylo_engine::Dialect::Sqlserver,
+        Dialect::Clickhouse => reylo_engine::Dialect::Clickhouse,
     };
     let analysis = serde_json::to_value(analysis).map_err(|e| e.to_string())?;
     // An entry of an older schema is no answer where the database now refuses the statement, so a
@@ -886,7 +1069,7 @@ fn statement_key(dialect: Dialect, sql: &str) -> Option<String> {
 /// analyzed again under a name of its own. They keep the URL's order, which decides which of
 /// `socket` and `socketPath` the engine opens. The URL alone names the connection: no variable of
 /// the environment is part of it.
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "clickhouse"))]
 fn server(url: &str) -> String {
     let (base, query) = url.split_once('?').unwrap_or((url, ""));
     let (scheme, rest) = base.split_once("://").unwrap_or(("", base));
@@ -896,9 +1079,12 @@ fn server(url: &str) -> String {
     let choosing: &[&str] = match Dialect::of(url) {
         Ok(Dialect::Postgres) => &["dbname", "host", "hostaddr", "options", "port", "user"],
         Ok(Dialect::Mysql) => &["socket", "socketPath"],
-        Ok(Dialect::Sqlite) | Err(_) => &[],
+        Ok(Dialect::Clickhouse) => &["ch_database", "clickhouse_setting_database", "http_header_x-clickhouse-database", "pathname"],
+        Ok(Dialect::Sqlite | Dialect::Sqlserver) | Err(_) => &[],
     };
-    let listed = |pair: &str| decoded(pair.split('=').next().unwrap_or_default());
+    // HTTP compares a header's name in any case.
+    let cased = |name: String| if name.to_ascii_lowercase().starts_with("http_header_") { name.to_ascii_lowercase() } else { name };
+    let listed = |pair: &str| cased(decoded(pair.split('=').next().unwrap_or_default()));
     let chosen: Vec<&str> = query.split('&').filter(|pair| choosing.contains(&listed(pair).as_str())).collect();
     let query = if chosen.is_empty() { String::new() } else { format!("?{}", chosen.join("&")) };
     format!("{scheme}://{user}@{host}{path}{query}")
@@ -1128,10 +1314,6 @@ mod tests {
         let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("entry-name-cases.json")).unwrap();
         for case in cases {
             let url = case["url"].as_str().unwrap();
-            // ClickHouse's are the loader's alone: the crate reads no ClickHouse.
-            if super::Dialect::of(url).is_err() {
-                continue;
-            }
             assert_eq!(super::server(url), case["server"].as_str().unwrap(), "{}", case["case"]);
         }
     }

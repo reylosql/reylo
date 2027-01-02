@@ -440,7 +440,7 @@ How `scripts` behaves:
 - **Input.** Each script reads your database schema and analyzed queries from stdin, as [JSON](/docs/protocol#reylo-run-input).
 - **Command lists.** The list can't be empty. Arguments can use `${VAR}` and `${VAR:-fallback}`. An unset variable is an error only when that script runs.
 - **Environment.** Scripts run from your project root, with the variables from your `.env` files.
-- **Reylo commands.** A script can be one of Reylo's own, like `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`. It runs with the same `reylo` binary.
+- **Reylo commands.** A script can be one of Reylo's own, like [`reylo generate:typescript`](/docs/typescript/codegen)<Rust> or [`reylo generate:rust-sqlx`](/docs/rust#codegen)</Rust>, as in `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`. It runs with the same `reylo` binary.
 - **Old name.** The `generators` key is deprecated. Its entries run with [`reylo generate`](/docs/codegen#reylo-generate), which is deprecated too.
 
 ## `shadow_url`

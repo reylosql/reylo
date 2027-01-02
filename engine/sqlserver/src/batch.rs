@@ -266,6 +266,14 @@ fn split_arrow_at(tokens: &mut [TokenWithSpan]) {
     }
 }
 
+/// Whether a statement ends with an `OPTION (…)`, which no query around it takes inside its parentheses.
+pub fn hinted(sql: &str) -> bool {
+    let Ok(mut tokens) = Tokenizer::new(&TSql, &text(sql)).tokenize_with_location() else { return false };
+    let all = tokens.len();
+    drop_hints(&mut tokens);
+    tokens.len() < all
+}
+
 /// A statement without its `OPTION (…)`, whose hints say how the server runs it and never what it
 /// returns: sqlparser reads none.
 fn drop_hints(tokens: &mut Vec<TokenWithSpan>) {
