@@ -434,7 +434,7 @@ while let Some(post) = posts.try_next().await? {
 
 ### Dynamic queries (preview)
 
-To filter, sort, or page a list as it runs, start it with its module's `query!`:
+To filter, sort, or page a list as it runs, start it with its module's `query!`. Leave any final `order by` or `limit` out of the statement, and add it with `order_by!` or `.limit()`:
 
 ```rust
 #[reylo::sql("
@@ -453,9 +453,17 @@ let total = posts.count().run(&pool).await?;
 let rows = posts.limit(20).offset(40).run(&pool).await?;
 ```
 
-Page numbers and counts are `u64`. To read the rows as they arrive, call `.stream(&pool)` in place of `.run(&pool)`.
+Each macro starts from the variable named after its module, here `posts`, and returns a new query. To start from another, pass it first:
 
-Write filters and sorts in your database's SQL, over the columns the query returns. The database checks each one as your crate compiles:
+```rust
+let drafts = posts::filter!("published_at is null");
+let untitled = posts::filter!(drafts, "title = ''");
+let everything = posts.run(&pool).await?; // still unfiltered
+```
+
+Write filters and sorts in your database's own SQL, over the columns the query returns. On MySQL, SQLite, and SQL Server, that means `like` in place of `ilike`.
+
+The database checks each one as your crate compiles:
 
 ```text
 error: column "titel" does not exist (42703)
@@ -464,19 +472,6 @@ error: column "titel" does not exist (42703)
    |
  9 |     posts = posts::filter!("titel ilike :term", term = term);
    |                            ^^^^^^^^^^^^^^^^^^^
-```
-
-Each call returns a new query and leaves the old one unchanged:
-
-```rust
-let drafts = posts::filter!("published_at is null");
-let everything = posts.run(&pool).await?; // still unfiltered
-```
-
-A filter goes on the variable named after the module. To filter another one, pass it first:
-
-```rust
-let untitled = posts::filter!(drafts, "title = ''");
 ```
 
 Filters are joined with `and`, and sorts apply in order. To let a request choose a sort, write each one out:
@@ -526,11 +521,12 @@ fn published(posts: &posts::List) -> posts::List {
 }
 ```
 
+Page numbers and counts are `u64`. To read the rows as they arrive, call `.stream(&pool)` in place of `.run(&pool)`.
+
 Rules for a query you filter:
 
 - **Lists only.** It returns any number of rows, and writes and locks none.
 - **Filters run last.** They see the rows the statement returns, after its `group by`, `distinct` and window functions.
-- **No outer `order by` or `limit`.** Leave them out of the statement, and add them with `order_by!` and `.limit()`.
 - **Unique column names.** Give two columns of one name an `as`.
 - **Counts before pages.** Call `.count()` before `.limit()` or `.offset()`. A page's count is an error.
 - **ClickHouse values.** Write each one's type, as in `"title ilike {term:String}"`.
@@ -743,7 +739,7 @@ error[E0560]: struct `Params` has no field named `user_id`
 Offline, the macro looks up your exact SQL in the [cached analyses](https://reylo.dev/docs/deployment#offline-builds) in `reylo/.cache/`, and prints a warning. It can't tell if your schema changed. If no entry matches, it fails. Which entries it reads depends on your URL (`direct_url` comes before `DATABASE_URL` and `.env`):
 
 - **Reachable database:** The macro reuses a cached entry if the live schema's fingerprint matches, and analyzes the query again if not. Rejected SQL, a bad config, or a login error fails the build, with no fallback to the cache.
-- **No URL set:** The macro tries Postgres, then SQLite, then MySQL, and skips dialects that aren't enabled. For each statement, it reads the newest compatible entry in the first dialect that matches. A cached error counts only if no database accepted the statement.
+- **No URL set:** The macro tries Postgres, SQLite, MySQL, SQL Server, then ClickHouse, and skips dialects that aren't enabled. For each statement, it reads the newest compatible entry in the first dialect that matches. A cached error counts only if no database accepted the statement.
 - **Unreachable database:** For a server's URL, the macro reads only that database's entries. If a SQLite file is missing, the macro tries that file's entry first, then the newest compatible entry.
 
 To read only `reylo/.cache/`, export `REYLO_OFFLINE=1` or `SQLX_OFFLINE=true`. It works even when `DATABASE_URL` is reachable, so a test job with an empty database compiles offline. Both accept 1 or true in any case:
@@ -1210,7 +1206,7 @@ What Reylo for Rust can't do yet, and what to do instead:
 | The `\|\|` operator on MySQL. It's `OR` to the server, and joins strings on sqlx's connections | Write `or` or `concat(a, b)` |
 | A decimal inside JSON that would be a `serde_json::Value`, as when it shares a key with a float or text | Cast it to text inside the JSON |
 
-Some values have no Rust equivalent. Reading one is an error that names the column, and a cast in the statement reads it:
+Some values have no Rust equivalent. Reading one is an error that names the column. A cast in the statement reads it, and so does a `String` in [`rust.codecs`](https://reylo.dev/docs/configuration#rustcodecs) for a decimal, date, or time:
 
 - **Dates and times.** `infinity`, `24:00:00`, and MySQL's `0000-00-00`. Years past 9999 too, except with `chrono`.
 - **Booleans.** Anything but 0 and 1 in a MySQL `TINYINT(1)` or a SQLite `BOOLEAN`.
