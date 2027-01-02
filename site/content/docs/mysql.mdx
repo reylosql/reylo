@@ -701,6 +701,8 @@ await db.run(ordersSince, { since: "2026-10-12 19:06:48" });
 select id from orders where placed_at > :since
 ```
 
+A date MySQL has none of throws, such as `2026-02-30`, and so does an empty string. MySQL would read either as `NULL` in a cast, which can turn a filter off.
+
 </Rules>
 
 A `BINARY`, `VARBINARY`, or `BLOB` parameter takes only a `Uint8Array`. It rejects base64 or hex text, which MySQL would store as the text's own bytes. Decode the text into a `Uint8Array` first.

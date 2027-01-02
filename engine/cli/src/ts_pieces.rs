@@ -369,7 +369,9 @@ fn mysql_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> String {
     match k {
         // MySQL reads the text 0 as the YEAR 2000, and the number 0 as 0000.
         "int" | "int8" if bare_name(t) != "year" => p.name("mysqlWriteInteger"),
-        "date" | "timestamp" => p.name("writeWallClock"),
+        // One compared with a YEAR, or with a date's, may be any year.
+        "int" | "int8" if !t["max"].is_null() => p.name("mysqlWriteYear"),
+        "date" | "timestamp" => p.name("mysqlWriteClock"),
         "bytes" => p.name("writeBytes"),
         "unknown" => p.name("mysqlWriteAny"),
         _ => p.name(match kind(t) {
@@ -425,6 +427,7 @@ fn own_check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect) -> Option<String> 
         // A Postgres inet or cidr, an IPv4 or an IPv6 address, is its text.
         "union" if dialect == Dialect::Postgres && column_kind(t, dialect) == "text" => "checkPlain",
         "enum" | "literal" | "union" | "struct" | "range" | "multirange" | "map" | "unknown" | "never" => return None,
+        "integer" if dialect == Dialect::Mysql && bare_name(t) == "year" => "checkYear",
         "integer" if dialect == Dialect::Sqlite || !t["bits"].is_null() => "checkInteger",
         _ => match column_kind(t, dialect).as_str() {
             "float" => "checkFloat",

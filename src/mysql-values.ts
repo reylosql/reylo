@@ -5,7 +5,7 @@
 // Standard Query's driver hands over.
 import type { Read, Write } from "./statement.ts";
 import { bigInteger, bitsInteger, bytesOf, DecodeError, float32s, truth, vectorText, writeJson } from "./values.ts";
-import { refuse, writeBytes } from "./writers.ts";
+import { refuse, writeBytes, writeWallClock } from "./writers.ts";
 
 /** A BIGINT as a BigInt, from its digits or the driver's own. */
 export const readBigInteger: Read = bigInteger;
@@ -60,7 +60,35 @@ export const writeValue: Write = (v, name) => (typeof v === "number" && !Number.
 
 /** A DECIMAL's text and a TIME's, each at a place a driver that writes values into the statement asks for, since MySQL reads neither in quotes as its type. */
 export const writeDecimal: Write = (v, name, bound) => ((bound.decimals ??= []).push(bound.values.length), writeValue(v, name, bound));
-export const writeTime: Write = (v, name, bound) => ((bound.times ??= []).push(bound.values.length), writeValue(v, name, bound));
+export const writeTime: Write = (v, name, bound) => {
+  if (typeof v === "string") {
+    const m = /^\s*[-+]?(\d+)(?::(\d+)(?::(\d+))?)?/.exec(v);
+    if (!m || (m[2] !== undefined && Number(m[1]) > 838) || Number(m[2]) > 59 || Number(m[3]) > 59) refuse(name, `is a TIME, from -838:59:59 to 838:59:59; got ${JSON.stringify(v)}, which MySQL reads as NULL or as another time.`);
+  }
+  (bound.times ??= []).push(bound.values.length);
+  return writeValue(v, name, bound);
+};
+
+/**
+ * A date with or without its time, as text MySQL has one for. It reads any other as NULL in a cast or a function
+ * and as text in a comparison, with no error, so that `cast(:until as date) is null` turns a filter off. Its zero
+ * dates have a month or a day of 0.
+ */
+export const writeClock: Write = (v, name, bound) => {
+  if (typeof v === "string") {
+    const [year, month, day, hour, minute, second] = (/^\s*(\d{4,})-(\d+)-(\d+)(?:[T\s]+(\d+):(\d+)(?::(\d+))?)?/.exec(v) ?? []).slice(1).map(Number) as [number, number, number, number, number, number];
+    const leap = year % 4 === 0 && (year % 100 !== 0 || (year % 400 === 0 && year !== 0));
+    const days = month === 2 ? (leap ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31;
+    if (!/^\s*\d/.test(v) || year > 9999 || month > 12 || day > days || hour > 23 || minute > 59 || second > 59) refuse(name, `is a date, and MySQL has none that is ${JSON.stringify(v)}, which it reads as NULL.`);
+  }
+  return writeWallClock(v, name, bound);
+};
+
+/** A value stored in a YEAR, which holds 0 and 1901 to 2155: MySQL stores 26 as 2026. */
+export const writeYear: Write = (v, name, bound) => {
+  const year = Number(v);
+  return year !== 0 && !(year >= 1901 && year <= 2155) ? refuse(name, `is a YEAR, 0 or 1901 to 2155; got ${JSON.stringify(v)}.`) : writeValue(v, name, bound);
+};
 
 /**
  * A whole number of an integer parameter, as a BigInt: mysql2 binds a number as a DOUBLE, which

@@ -273,6 +273,39 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
   }
 });
 
+test("MySQL: a date, a time or a year it has none of is refused wherever it stands, where MySQL would read NULL or another", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_casts_clock", "create table t (id int primary key, d date null, at datetime null, span time null, y year null); insert into t values (1, '2026-02-28', '2026-02-28 10:00:00', '10:00:00', 2026), (2, '2024-02-29', '2024-02-29 23:59:59', '-838:59:59', 1901);");
+  const client = own.db;
+  const root = project("mysql2");
+  try {
+    const ids = async (name: string, where: string, v: unknown) => (await on(client).run((await built(root, own.url, name, `select id from t where ${where} order by id`)).query, { v }) as { id: number }[]).map((r) => r.id);
+    // MySQL's own cast and functions read an impossible date as NULL, which a filter takes for none given.
+    const dates = { cast: "(cast(:v as date) is null or d <= cast(:v as date))", compare: "d <= :v", call: "(last_day(:v) is null or d <= last_day(:v))" };
+    for (const [name, where] of Object.entries(dates)) {
+      for (const v of ["2026-02-30", "2025-02-29", "1900-02-29", "0000-02-29", "2026-13-01", "12026-01-01", "+012026-01-01", "", "soon"]) await assert.rejects(ids(name, where, v), /Parameter "v" is a date, and MySQL has none that is/, `${name} ${v}`);
+      assert.deepEqual(await ids(name, where, "2024-02-29"), [2], name);
+      assert.deepEqual(await ids(name, where, "2026-2-28"), [1, 2], name);
+    }
+    await assert.rejects(ids("moment", "at <= :v", "2026-02-28 24:00:00"), /MySQL has none that is "2026-02-28 24:00:00"/);
+    assert.deepEqual(await ids("moment", "at <= :v", "2026-02-28T10:00:00"), [1, 2]);
+    // The dates with a month or a day of 0 are dates to it.
+    assert.deepEqual(await ids("zero", "d >= :v", "0000-00-00"), [1, 2]);
+    assert.deepEqual(await ids("partial", "d >= :v", "2026-00-00"), [1]);
+    for (const v of ["839:00:00", "10:60:00", "10:00:60", "", "noon"]) await assert.rejects(ids("span", "span <= :v", v), /Parameter "v" is a TIME, from -838:59:59 to 838:59:59/, v);
+    assert.deepEqual(await ids("span", "span <= :v", "-838:59:59"), [2]);
+    // A year is one a YEAR holds where it is stored, and any where a date's is compared.
+    const store = (await built(root, own.url, "store", "update t set y = :y where id = 1")).query;
+    for (const y of [26, 1900, 2156]) await assert.rejects(async () => on(client).run(store, { y }), /Parameter "y" is a YEAR, 0 or 1901 to 2155; got/, String(y));
+    for (const y of [0, 2155]) await on(client).run(store, { y });
+    assert.deepEqual(await ids("born", "year(d) = :v", 1850), []);
+    const rows = (await built(root, own.url, "rows", "insert into t (id, y) select r.id, r.y from :rows::rows(id int, y year) as r")).query;
+    await assert.rejects(async () => on(client).run(rows, { rows: [{ id: 3, y: 26 }] }), /year, 0 or 1901 to 2155; got 26/);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a window frame's bound, NTILE's argument and the offset of LAG and LEAD take the bare placeholder, and the value is checked", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_window_casts");
   const url = new URL(own.url);

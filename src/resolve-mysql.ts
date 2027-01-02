@@ -3,12 +3,12 @@
 import { DATE, DATETIME, GEOMETRY, JSON_TYPE, LONGLONG } from "./drivers-mysql.ts";
 import type { Inputs, QueryDefinition } from "./definition.ts";
 import { bareName, isMysqlBits, isMysqlSet, membersOf } from "./engine-type.ts";
-import { bitWriter, readBigInteger, readBytes, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, readWrittenBit, readWrittenBytes, readWrittenTime, readWrittenTimestamp, setWriter, writeAny, writeDocument, writeDecimal, writeInteger, writeTime, writeValue, writeVector } from "./mysql-values.ts";
+import { bitWriter, readBigInteger, readBytes, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, readWrittenBit, readWrittenBytes, readWrittenTime, readWrittenTimestamp, setWriter, writeAny, writeClock, writeDocument, writeDecimal, writeInteger, writeTime, writeValue, writeVector, writeYear } from "./mysql-values.ts";
 import { readExactJson, type WrittenRead } from "./pieces.ts";
 import { resolved, wrapped } from "./resolve.ts";
 import type { Read, Statement, Write } from "./statement.ts";
 import type { Kind } from "./values.ts";
-import { writeBytes, writeWallClock } from "./writers.ts";
+import { writeBytes } from "./writers.ts";
 
 type Module = QueryDefinition<"mysql">;
 
@@ -29,10 +29,10 @@ function writerOf({ type, kind }: Inputs[string]): Write {
     case "int":
     case "int8":
       // MySQL reads the text 0 as the YEAR 2000, and the number 0 as 0000.
-      return bareName(type) === "year" ? writeValue : writeInteger;
+      return bareName(type) !== "year" ? writeInteger : type.kind === "integer" && type.max !== undefined ? writeYear : writeValue;
     case "date":
     case "timestamp":
-      return writeWallClock;
+      return writeClock;
     case "bytes":
       return writeBytes;
     case "unknown":

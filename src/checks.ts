@@ -86,6 +86,12 @@ export const checkInteger: Check = (type, written, v, dialect, fail) => {
   return Number.isSafeInteger(exact) ? exact : new Raw(n.toString());
 };
 
+/** A MySQL YEAR, which holds 0 and 1901 to 2155: JSON_TABLE reads 26 as 2026. */
+export const checkYear: Check = (type, written, v, dialect, fail) => {
+  const year = checkInteger(type, written, v, dialect, fail) as number;
+  return year !== 0 && (year < 1901 || year > 2155) ? fail(`is ${written}, 0 or 1901 to 2155; got ${year}.`) : year;
+};
+
 /**
  * An integer in `range`, as a number, a BigInt or, where `digits`, a string of its digits.
  *
@@ -272,6 +278,7 @@ function own(type: EngineType, dialect: Dialect): Check | undefined {
     case "never":
       return undefined;
     case "integer":
+      if (dialect === "mysql" && bareName(type) === "year") return checkYear;
       if (dialect === "sqlite" || type.bits !== undefined) return checkInteger;
   }
   switch (columnKind(type, dialect)) {
