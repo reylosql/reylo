@@ -48,7 +48,7 @@ impl Connection for Keeping {
     }
 
     async fn execute(&self, sent: Sent<'_, '_>) -> Result<u64, tokio_postgres::Error> {
-        self.client.execute(sent).await
+        Connection::execute(&self.client, sent).await
     }
 }
 
