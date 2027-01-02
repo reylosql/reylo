@@ -88,6 +88,7 @@ func TestWiden(t *testing.T) {
 	at := time.Unix(1, 0)
 	for _, c := range []struct{ src, want any }{
 		{uint8(200), uint64(200)}, {int8(-3), int64(-3)}, {uint32(4294967295), float64(4294967295)}, {float32(0.5), 0.5}, {true, uint8(1)}, {false, int64(0)},
+		{true, ptr(true)}, {true, ptr(uint8(1))}, {true, big.NewInt(1)}, {[]bool{true}, []*bool{ptr(true).(*bool)}},
 		{uint8(7), ptr(uint64(7))}, {ptr(uint8(7)), ptr(uint64(7))}, {(*uint8)(nil), (*uint64)(nil)}, {none, (*float64)(nil)}, {none, (*string)(nil)},
 		{uint64(18446744073709551615), new(big.Int).SetUint64(18446744073709551615)}, {ptr(int8(-3)), big.NewInt(-3)}, {none, (*big.Int)(nil)}, {at, ptr(at)}, {"a", ptr("a")},
 		{[]uint8{1, 2}, []uint64{1, 2}}, {[]*any{}, []string{}}, {[]*uint8{nil, ptr(uint8(3)).(*uint8)}, []*int64{nil, ptr(int64(3)).(*int64)}},

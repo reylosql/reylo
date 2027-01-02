@@ -180,7 +180,7 @@ func reyloCHWiden(dst, src reflect.Value) error {
 		dst.SetZero()
 		return nil
 	}
-	if src.Kind() == reflect.Bool {
+	if src.Kind() == reflect.Bool && (dst.CanInt() || dst.CanUint() || dst.Type() == reflect.TypeFor[*big.Int]()) {
 		n := uint8(0)
 		if src.Bool() {
 			n = 1
@@ -193,7 +193,7 @@ func reyloCHWiden(dst, src reflect.Value) error {
 	} else if src.CanInt() || src.CanUint() {
 		text = fmt.Sprint(src.Interface())
 	}
-	if n, ok := new(big.Int).SetString(text, 10); ok && dst.Type() == reflect.TypeOf(n) {
+	if n, ok := new(big.Int).SetString(text, 10); ok && dst.Type() == reflect.TypeFor[*big.Int]() {
 		dst.Set(reflect.ValueOf(n))
 		return nil
 	}

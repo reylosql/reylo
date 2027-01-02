@@ -6,18 +6,22 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/shopspring/decimal"
 )
 
 const shareOfSQL = `select
-  if({n:UInt64} = 0, 0, {n:UInt64} * 1000) as scaled,
+  if({n:UInt64} = 0, 0, intDiv(toUInt64(100), {n:UInt64})) as scaled,
   if({n:UInt64} = 0, 0, 100 / {n:UInt64}) as share,
-  if({n:UInt64} = 0, null, toDecimal64(1.5, 2)) as price,
-  if({n:UInt64} = 0, 0, toDecimal64(1.5, 2)) as total,
-  if({n:UInt64} = 0, [], ['a', 'b']) as tags,
-  if({n:UInt64} = 0, 0, toInt128(-5)) as large`
+  if({n:UInt64} = 0, null, toNullable(toDecimal64(intDiv(3, {n:UInt64}), 2))) as price,
+  if({n:UInt64} = 0, 0, toDecimal64(intDiv(3, {n:UInt64}), 2)) as total,
+  if({n:UInt64} = 0, [], [toString(intDiv(4, {n:UInt64}))]) as tags,
+  if({n:UInt64} = 0, 0, toInt128(intDiv(-10, toInt64({n:UInt64})))) as large,
+  if({n:UInt64} = 0, [true], [toNullable(intDiv(100, {n:UInt64}) = 50)]) as flags,
+  if({n:UInt64} = 0, toDate('2026-01-02'), toDate32(toDate32('2026-01-02') + intDiv(2, {n:UInt64}))) as day,
+  multiIf({n:UInt64} = 0, toUInt8(1), intDiv(100, {n:UInt64}) > 0, toFloat64(intDiv(3, {n:UInt64})), 2.5) as weight`
 
 // ShareOfQuery is the statement in share_of.sql, with its parameters.
 type ShareOfQuery struct {
@@ -32,6 +36,9 @@ type ShareOfRow struct {
 	Total  decimal.Decimal  `json:"total"`
 	Tags   []string         `json:"tags"`
 	Large  *big.Int         `json:"large"`
+	Flags  []*bool          `json:"flags"`
+	Day    time.Time        `json:"day"`
+	Weight float64          `json:"weight"`
 }
 
 // shareOfColumns are the columns this code reads, by name, and their types.
@@ -42,6 +49,9 @@ var shareOfColumns = []reyloCHColumn{
 	{"total", "Decimal"},
 	{"tags", "Array(String)"},
 	{"large", "Int128"},
+	{"flags", "Array(Nullable(Bool))"},
+	{"day", "Date32"},
+	{"weight", "Float64"},
 }
 
 // Run runs the statement and returns its one row.
@@ -54,8 +64,12 @@ func (q ShareOfQuery) Run(ctx context.Context, db DBTX) (ShareOfRow, error) {
 }
 
 func scanShareOfRow(rows driver.Rows) (r ShareOfRow, err error) {
-	if err = rows.Scan(&r.Scaled, &r.Share, &r.Price, &r.Total, &r.Tags, &r.Large); err != nil {
+	var c7 time.Time
+	if err = rows.Scan(&r.Scaled, &r.Share, &r.Price, &r.Total, &r.Tags, &r.Large, &r.Flags, &c7, &r.Weight); err != nil {
 		return r, fmt.Errorf("share_of.sql: %w", err)
+	}
+	if r.Day, err = reyloCHDay(c7); err != nil {
+		return r, fmt.Errorf("share_of.sql: column \"day\": %w", err)
 	}
 	return r, nil
 }

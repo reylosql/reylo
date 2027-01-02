@@ -3,7 +3,9 @@ package clickhousecheck
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/reylosql/reylo/go/e2e/clickhousedb"
 	"github.com/reylosql/reylo/go/e2e/clickhouseplain"
 	"github.com/reylosql/reylo/go/e2e/dsn"
+	"github.com/shopspring/decimal"
 )
 
 // TestChanged alters a column's type after the code was generated, which the driver alone reads as another value.
@@ -103,25 +106,45 @@ func TestStar(t *testing.T) {
 // TestFolded reads a statement whose columns come back as a narrower type where a parameter's value settles an if, as a
 // guard against a division by 0 does: a 0 as a UInt8, a null and an empty list as ones of no type.
 func TestFolded(t *testing.T) {
+	text, err := os.ReadFile("../clickhousedb/share_of.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := func(n int) time.Time { return time.Date(2026, 1, n, 0, 0, 0, 0, time.UTC) }
 	for _, proto := range []string{"native", "http"} {
 		t.Run(proto, func(t *testing.T) {
 			ctx, db := context.Background(), open(t, proto, nil)
-			for n, want := range map[uint64]string{0: "0 0 <nil> 0 [] 0", 2: "2000 50 1.5 1.5 [a b] -5"} {
-				r, err := clickhousedb.ShareOfQuery{N: n}.Run(ctx, db)
+			types := map[uint64]string{}
+			for n, want := range map[uint64]clickhousedb.ShareOfRow{
+				0: {Tags: []string{}, Large: new(big.Int), Flags: []*bool{ptr(true)}, Day: day(2), Weight: 1},
+				2: {Scaled: 50, Share: 50, Price: ptr(decimal.New(100, -2)), Total: decimal.New(100, -2), Tags: []string{"2"}, Large: big.NewInt(-5), Flags: []*bool{ptr(true)}, Day: day(3), Weight: 1},
+			} {
+				rows, err := db.Query(clickhouse.Context(ctx, clickhouse.WithParameters(clickhouse.Parameters{"n": fmt.Sprint(n)})), string(text))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, column := range rows.ColumnTypes() {
+					types[n] += column.DatabaseTypeName() + " "
+				}
+				rows.Close()
+				got, err := clickhousedb.ShareOfQuery{N: n}.Run(ctx, db)
 				if err != nil {
 					t.Errorf("%d: %v", n, err)
 					continue
 				}
-				price := "<nil>"
-				if r.Price != nil {
-					price = r.Price.String()
+				if !got.Total.Equal(want.Total) || (got.Price == nil) != (want.Price == nil) || got.Price != nil && !got.Price.Equal(*want.Price) || got.Large.Cmp(want.Large) != 0 {
+					t.Errorf("%d: read %+v, not %+v", n, got, want)
 				}
-				if got := fmt.Sprint(r.Scaled, r.Share, " ", price, " ", r.Total, r.Tags, r.Large); got != want {
-					t.Errorf("%d: read %s, not %s", n, got, want)
+				got.Price, got.Total, got.Large = want.Price, want.Total, want.Large
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("%d: read %+v, not %+v", n, got, want)
 				}
-				if r, err := (clickhouseplain.ShareOfQuery{N: n}).Run(ctx, db); err != nil || (r.Price == nil) != (n == 0) || r.Total != map[bool]float64{true: 0, false: 1.5}[n == 0] {
+				if r, err := (clickhouseplain.ShareOfQuery{N: n}).Run(ctx, db); err != nil || (r.Price == nil) != (n == 0) || r.Total != want.Total.InexactFloat64() {
 					t.Errorf("%d, as plain types: %+v %v", n, r, err)
 				}
+			}
+			if !strings.HasPrefix(types[0], "UInt8 Float64 Nullable(Nothing) UInt8 Array(Nothing) UInt8 Array(Bool) Date UInt8") || types[0] == types[2] {
+				t.Errorf("the server folded nothing: %s, and %s", types[0], types[2])
 			}
 		})
 	}
