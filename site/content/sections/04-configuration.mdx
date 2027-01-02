@@ -439,7 +439,9 @@ event.length;    // "PT1H30M"
 event.price;     // "12.50"
 ```
 
-A parameter takes the same text as a `&str`. Any other text is an error before the query is sent, and a time finer than the database keeps is cut to its precision. In SQLite, the text is the one the column stores.
+A parameter takes the same text as a `&str`. Any other text is an error before the query is sent. In SQLite, the text is the one the column stores.
+
+A column still rounds a time finer than it keeps. On MySQL, write `:at::datetime` to cut it instead.
 
 </Rust>
 

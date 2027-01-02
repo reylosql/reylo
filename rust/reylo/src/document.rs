@@ -678,7 +678,7 @@ mod postgres {
     }
 
     /// The C locale's form, as `-$1,234.50`: another's says nowhere which character is its point.
-    pub(crate) fn cents(text: &str) -> Option<i64> {
+    fn cents(text: &str) -> Option<i64> {
         let (minus, amount) = text.strip_prefix('-').map_or((false, text), |amount| (true, amount));
         let (whole, cents) = amount.strip_prefix('$')?.split_once('.')?;
         let digits: String = whole.split(',').chain([cents]).collect();
@@ -992,8 +992,6 @@ mod postgres {
 }
 #[cfg(feature = "postgres")]
 pub use postgres::{Hstore, Multirange, Range, Vector};
-#[cfg(feature = "postgres")]
-pub(crate) use postgres::cents;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
 pub use postgres::HalfVector;
 

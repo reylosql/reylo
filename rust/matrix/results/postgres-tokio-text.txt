@@ -1,4 +1,4 @@
-1640 exact, 56 refused, 0 wrong, 27 writes of a value whose read is refused
+1568 exact, 56 refused, 0 wrong, 27 writes of a value whose read is refused
 
 refused | numrange | empty | column v: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, nested
 refused | numrange | empty | column pair: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | record

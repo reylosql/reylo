@@ -1,4 +1,4 @@
-1620 exact, 76 refused, 0 wrong, 27 writes of a value whose read is refused
+1548 exact, 76 refused, 0 wrong, 27 writes of a value whose read is refused
 
 refused | nummultirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, nested, nested_param, param
 refused | nummultirange | every value | grid_nummultirange_vs: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `vs::text`) or unnest it into a range array (as `array(select unnest(vs))`) | nested_record, nested_record_member

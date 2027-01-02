@@ -947,7 +947,6 @@ impl Types {
         let (asked, name) = match &t.kind {
             Kind::Enum(e) | Kind::Literal(e) => return self.text_kind(&e.ty),
             Kind::Decimal(_) => (codecs.decimal == Some(RustDecimal::String), "Decimal"),
-            Kind::Opaque if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("money") => (codecs.decimal == Some(RustDecimal::String), "Money"),
             Kind::Date(_) => (codecs.date.is_some(), "Date"),
             Kind::Time(time) => (codecs.time.is_some(), if time.offset { "TimeTz" } else { "Time" }),
             Kind::DateTime(_) => (codecs.datetime.is_some(), "DateTime"),
@@ -957,7 +956,7 @@ impl Types {
             _ => return None,
         };
         let digits = match (name, self.dialect) {
-            ("Decimal" | "Money" | "Date" | "TimeTz" | "Interval", _) => None,
+            ("Decimal" | "Date" | "TimeTz" | "Interval", _) => None,
             ("Time", Dialect::Postgres) => Some(255),
             // Six, so that two of them sort as their texts do.
             (_, Dialect::Postgres) => Some(6),
@@ -2030,18 +2029,22 @@ impl Types {
             (Kind::Json(_), false) => (quote!(T), quote!(json_member(#key, ::core::option::Option::Some(value), serializer))),
             _ => return None,
         };
-        let kept = call.to_string();
+        Some(self.member_writer(&quote!(T: ::reylo::serde::Serialize,), &value, &quote!(::reylo::__private::#call)))
+    }
+
+    /// The function of the body `write` that writes a member, one for all those of one text.
+    fn member_writer(&mut self, generics: &TokenStream2, value: &TokenStream2, write: &TokenStream2) -> String {
+        let function = quote! {
+            <#generics S: ::reylo::serde::Serializer>(value: &#value, serializer: S) -> ::core::result::Result<S::Ok, S::Error> { #write }
+        };
+        let kept = function.to_string();
         if let Some(writer) = self.codec_wrappers.get(&kept) {
-            return Some(writer.to_string());
+            return writer.to_string();
         }
         let writer = format_ident!("__reylo_member_{}", self.codec_wrappers.len());
-        self.items.push(quote! {
-            fn #writer<T: ::reylo::serde::Serialize, S: ::reylo::serde::Serializer>(value: &#value, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
-                ::reylo::__private::#call
-            }
-        });
+        self.items.push(quote!(fn #writer #function));
         self.codec_wrappers.insert(kept, writer.clone());
-        Some(writer.to_string())
+        writer.to_string()
     }
 
     /// The function that writes the member or composite field `key` of `t`, of the Rust type `ty`, within what
@@ -2053,22 +2056,10 @@ impl Types {
             return None;
         }
         let write: syn::Path = syn::parse_str(self.field_wire(t).unwrap_or("::reylo::serde::Serialize::serialize")).ok()?;
-        let kept = quote!(#key #limit #nests #ty).to_string();
-        if let Some(writer) = self.codec_wrappers.get(&kept) {
-            return Some(writer.to_string());
-        }
-        let writer = format_ident!("__reylo_member_{}", self.codec_wrappers.len());
         let even = nests.then(|| quote!(::reylo::__private::even::<_, S::Error>(#key, value)?;));
         let value = texts.map_or_else(|| quote!(value), |texts| quote!(&#texts));
         let value = limit.map_or_else(|| value.clone(), |limit| quote!(&::reylo::__private::fit_member::<_, S::Error>(#key, #limit, #value)?));
-        self.items.push(quote! {
-            fn #writer<S: ::reylo::serde::Serializer>(value: &#ty, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
-                #even
-                #write(#value, serializer)
-            }
-        });
-        self.codec_wrappers.insert(kept, writer.clone());
-        Some(writer.to_string())
+        Some(self.member_writer(&quote!(), ty, &quote!(#even #write(#value, serializer))))
     }
 
     /// A member's `value`, of a type with a text the project file asks for, as the codecs that write each one.
@@ -2114,7 +2105,6 @@ impl Types {
             }
             Kind::String(_) if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("char") => return Some(quote!(::reylo::__private::Limit::Char)),
             Kind::String(_) if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("name") => return Some(quote!(::reylo::__private::Limit::Length { most: 63, bytes: true })),
-            Kind::Integer(_) if self.dialect == Dialect::Mysql && t.label.as_deref() == Some("year") => return Some(quote!(::reylo::__private::Limit::Year)),
             Kind::String(StringType { size: Some(size), .. }) if self.dialect != Dialect::Sqlite => {
                 let (most, bytes) = (size.exact.or(size.max)?, size.unit.is_some());
                 return Some(quote!(::reylo::__private::Limit::Length { most: #most, bytes: #bytes }));
@@ -2124,6 +2114,7 @@ impl Types {
                 let (most, exact) = (size.exact.or(size.max)?, size.exact.is_some());
                 return Some(quote!(::reylo::__private::Limit::Bytes { most: #most, exact: #exact }));
             }
+            Kind::Integer(_) if self.dialect == Dialect::Mysql && t.label.as_deref() == Some("year") => return Some(quote!(::reylo::__private::Limit::Year)),
             Kind::Time(t) => &t.tick,
             Kind::DateTime(t) => &t.tick,
             Kind::Instant(t) => &t.tick,
@@ -3388,7 +3379,6 @@ mod tests {
             let asked = Features { codecs, jiff, ..Options::default().into() };
             for (dialect, t, of) in [
                 (Dialect::Postgres, kind(Kind::Decimal(Default::default()), "numeric"), "Decimal"),
-                (Dialect::Postgres, kind(Kind::Opaque, "money"), "Money"),
                 (Dialect::Postgres, kind(Kind::Date(Default::default()), "date"), "Date"),
                 (Dialect::Postgres, kind(Kind::Time(Default::default()), "time"), "Time<255>"),
                 (Dialect::Postgres, kind(Kind::Time(TimeType { offset: true, ..Default::default() }), "timetz"), "TimeTz"),
@@ -3448,6 +3438,18 @@ mod tests {
         ] {
             assert!(all.contains(part), "{part} in {all}");
         }
+
+        // Two members of one name are written each as its own kind.
+        let mut types = Types::with_features(Dialect::Postgres, asked, Span::call_site(), false);
+        for (name, t) in [("one", &instant), ("two", &kind(Kind::DateTime(Default::default()), "timestamp"))] {
+            types.param(&Type::new(Kind::Struct(StructType { fields: vec![field("at", t, false)], patterns: vec![], extra: None })), false, name).unwrap();
+        }
+        let all: String = types.finish(&BTreeSet::new()).unwrap().items.iter().map(|t| normal(t.clone())).collect();
+        for part in ["__reylo_member_0", "__reylo_member_1", "InText::<Instant<6>>::new", "InText::<DateTime<6>>::new"] {
+            assert!(all.contains(part), "{part} in {all}");
+        }
+        // Postgres's money is an amount in its currency's smallest unit, which no text of it says.
+        assert_eq!(column_with(Dialect::Postgres, asked, &kind(Kind::Opaque, "money")).unwrap().0, "::reylo::sqlx::postgres::types::PgMoney");
     }
 
     #[test]

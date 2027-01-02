@@ -170,6 +170,10 @@ pub(crate) fn iso(text: &str) -> Option<Parts> {
             return None;
         }
         let (year, month, day) = (number(year, year.len().clamp(4, 7))? as i32, number(fields.next()?, 2)?, number(fields.next()?, 2)?);
+        // The year before 1 is 1 BC.
+        if bc && year == 0 {
+            return None;
+        }
         parts.date = Some((if bc { 1 - year } else if sign < 0 { -year } else { year }, month as u8, day as u8));
     } else if bc {
         return None;
@@ -195,10 +199,11 @@ pub(crate) fn iso(text: &str) -> Option<Parts> {
         parts.clock = Some((hour as u8, minute as u8, second as u8, nanos));
         if let Some(offset) = offset.filter(|_| !zulu) {
             let mut fields = offset[1..].splitn(3, ':');
-            let hours = fields.next()?;
+            // Three digits are hours past 99, as a POSIX zone may have, and not `+020`, twenty minutes to Postgres.
+            let hours = fields.next().filter(|hours| hours.len() < 3 || !hours.starts_with('0'))?;
             let mut seconds = number(hours, hours.len().clamp(2, 3))? * 3600;
             for unit in [60, 1] {
-                seconds += fields.next().map_or(Some(0), |field| number(field, 2))? * unit;
+                seconds += fields.next().map_or(Some(0), |field| number(field, 2).filter(|n| *n < 60))? * unit;
             }
             parts.east = Some(if offset.starts_with('-') { -(seconds as i32) } else { seconds as i32 });
         } else if offset.is_some() {
@@ -212,15 +217,16 @@ pub(crate) fn iso(text: &str) -> Option<Parts> {
 
 /// An interval's months, days and microseconds from its text, as Postgres writes one in the session's `intervalstyle`, of
 /// the two that it and other clients read: `postgres`, as `1 year 2 mons -3 days +04:05:06.789`, and `iso_8601`, as
-/// `P1Y2M-3DT4H5M6.789S`. ISO 8601's may have weeks too, and one sign for all of it in front. A finer fraction is cut.
+/// `P1Y2M-3DT4H5M6.789S`. ISO 8601's may have weeks too, and one sign for all of it in front of parts that have none.
+/// A finer fraction is cut.
 #[cfg(feature = "postgres")]
 pub(crate) fn interval(text: &str) -> Option<(i32, i32, i64)> {
     let (mut months, mut days, mut micros) = (0i64, 0i64, 0i128);
     // Seconds with a fraction, as microseconds, whose sign a `-0.5` has and its `0` doesn't.
     let seconds = |text: &str| -> Option<i128> {
-        let (minus, digits) = text.strip_prefix('-').map_or((false, text), |digits| (true, digits));
-        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
-        if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+        let (minus, whole) = (whole.starts_with('-'), whole.strip_prefix(['-', '+']).unwrap_or(whole));
+        if fraction.is_empty() || !fraction.bytes().chain(whole.bytes()).all(|b| b.is_ascii_digit()) {
             return None;
         }
         let micros = whole.parse::<i128>().ok()?.checked_mul(1_000_000)? + i128::from(number(&format!("{fraction:0<6}")[..6], 6)?);
@@ -236,6 +242,9 @@ pub(crate) fn interval(text: &str) -> Option<(i32, i32, i64)> {
         None => (1, text),
     };
     if let Some(iso) = iso.strip_prefix('P') {
+        if iso.is_empty() || iso.ends_with('T') || iso.len() + 1 < text.len() && iso.contains(['-', '+']) {
+            return None;
+        }
         let (date, clock) = iso.split_once('T').unwrap_or((iso, ""));
         for (part, clock) in [(date, false), (clock, true)] {
             for field in part.split_inclusive(|c: char| c.is_ascii_uppercase()) {
@@ -257,7 +266,11 @@ pub(crate) fn interval(text: &str) -> Option<(i32, i32, i64)> {
         while let Some(field) = fields.next() {
             if let Some((hours, rest)) = field.split_once(':') {
                 let (minutes, rest) = rest.split_once(':')?;
-                let clock = i128::from(hours.trim_start_matches(['+', '-']).parse::<u64>().ok()?) * 3_600_000_000 + i128::from(number(minutes, 2)?) * 60_000_000 + seconds(rest)?;
+                let whole = hours.strip_prefix(['+', '-']).unwrap_or(hours);
+                let hour = number(whole, whole.len().max(1)).map(i128::from)?;
+                let second = number(rest.split('.').next()?, 2)?;
+                let minute = number(minutes, 2).filter(|minute| *minute < 60 && second < 60)?;
+                let clock = hour * 3_600_000_000 + i128::from(minute) * 60_000_000 + seconds(rest)?;
                 micros += if hours.starts_with('-') { -clock } else { clock };
                 continue;
             }
@@ -419,7 +432,7 @@ mod tests {
         assert_eq!(read("1879-12-31T16:07:02-07:52:58"), Parts { clock: Some((16, 7, 2, 0)), east: Some(-28_378), ..date((1879, 12, 31)) });
         assert_eq!(read("0044-03-15T12:00:00+168:59 BC").east, Some(608_340));
         assert_eq!(read("2026-10-20 10:00:00.123456"), Parts { clock: Some((10, 0, 0, 123_456_000)), ..date((2026, 10, 20)) });
-        for text in ["", "infinity", "-infinity", "20/10/2026", "2026-10", "26-10-20", "2026-10-20T", "10:00:00 BC", "99999999-01-01", "2026-10-20T10:00:00Zulu", "10:00.5", "10:00:00+02Z", "10:00:00.", "+2026-10-20", "-000043-03-15 BC", "é", "10:00:00.é"] {
+        for text in ["", "infinity", "-infinity", "20/10/2026", "2026-10", "26-10-20", "2026-10-20T", "10:00:00 BC", "99999999-01-01", "2026-10-20T10:00:00Zulu", "10:00.5", "10:00:00+02Z", "10:00:00.", "10:00:00+020", "10:00:00+02:60", "10:00:00+02:00:99", "0000-02-28 BC", "+2026-10-20", "-000043-03-15 BC", "é", "10:00:00.é"] {
             assert_eq!(iso(text), None, "{text}");
         }
     }
@@ -477,7 +490,7 @@ mod tests {
             assert_eq!((duration(parts).as_str(), interval(text)), (text, Some(parts)));
         }
         assert_eq!((interval("P2W"), interval("PT1.9999999S"), interval("+P1D")), (Some((0, 14, 0)), Some((0, 0, 1_999_999)), Some((0, 1, 0))));
-        for text in ["PT1.S", "PT1.é12345S", "P1.5D", "PT99999999999999999999H", "--P1D", "1 day 1:2:03"] {
+        for text in ["PT1.S", "PT1.é12345S", "P1.5D", "PT99999999999999999999H", "--P1D", "1 day 1:2:03", "", "P", "PT", "P1DT", "04:60:00", "04:05:61", "04:05:6", "--1:02:03", "+-1:02:03", "PT--5S", "-P1M-1D", "-P+1D"] {
             assert_eq!(interval(text), None, "{text}");
         }
     }
