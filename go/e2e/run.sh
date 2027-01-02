@@ -6,8 +6,14 @@
 # REYLO_GO_E2E_ALL=1 refuses a skip, as CI runs it. SQLite always runs. The matrix (matrix/) runs every
 # type of a dialect in every place a value can be, MySQL's on REYLO_TEST_MYSQL_9 where that is set, since
 # an older server has no VECTOR.
+#
+# run.sh [<part>...]: all of it, or those parts alone, which CI runs side by side: samples, every statement of testdata,
+# and the matrix of postgres, of clickhouse, or of the others, MySQL, SQLite and SQL Server.
 set -euo pipefail
 cd "$(dirname "$0")"
+parts="${*:-samples postgres clickhouse others}"
+for p in $parts; do case $p in samples | postgres | clickhouse | others) ;; *) echo "run.sh: $p is no part: samples, postgres, clickhouse or others" >&2; exit 2 ;; esac; done
+part() { [[ " $parts " == *" $1 "* ]]; }
 if [ "${REYLO_GO_E2E_ALL:-}" = 1 ]; then
   for v in REYLO_TEST_PG REYLO_TEST_MYSQL REYLO_TEST_MYSQL_9 REYLO_TEST_SQLSERVER REYLO_TEST_CLICKHOUSE REYLO_TEST_CLICKHOUSE_NATIVE; do
     [ -n "${!v:-}" ] || { echo "run.sh: $v is unset" >&2; exit 1; }
@@ -36,6 +42,9 @@ alone() { # alone <testdata dialect> <url>: each statement in a package of its o
   done
   .bin/reylo generate:go "./alone/$1/..." --url "$2"
 }
+packages=() built=()
+if part samples; then
+built=(./alone/...)
 alone sqlite "$SQLITE_URL"
 if [ -n "${PG_URL:-}" ]; then alone postgres "$PG_URL"; fi
 if [ -n "${PG_GIS_URL:-}" ]; then alone postgis "$PG_GIS_URL"; fi
@@ -63,19 +72,21 @@ for p in ./pgcheck ./gischeck ./mysqlcheck ./mssqlcheck ./pagescheck ./clickhous
   [ -d "$p" ] || continue
   [[ " ${skip[*]:-} " == *" $p "* ]] && echo "run.sh: skipped $p, its URL is unset" || packages+=("$p")
 done
+fi
 writers=()
 matrix() { # matrix <dialect> <url> <check>...: the matrix's code, beside the others'
   go run ./matrix/write "$1" "$2" & writers+=($!)
   shift 2 && packages+=("$@")
 }
 go build -o /dev/null ./matrix/write
-matrix sqlite "" ./matrix/modernc ./matrix/mattn ./matrix/ncruces
-if [ -n "${PG_GIS_URL:-}" ]; then matrix postgres "$REYLO_TEST_PG" ./matrix/postgres; fi
-if [ -n "${MYSQL_URL:-}" ]; then matrix mysql "${REYLO_TEST_MYSQL_9:-$REYLO_TEST_MYSQL}" ./matrix/mysql; fi
-if [ -n "${SQLSERVER_URL:-}" ]; then matrix sqlserver "$REYLO_TEST_SQLSERVER" ./matrix/sqlserver; fi
-if [ -n "${CLICKHOUSE_URL:-}" ]; then matrix clickhouse "$REYLO_TEST_CLICKHOUSE" ./matrix/clickhouse; fi
-for w in "${writers[@]}"; do wait "$w"; done
-go vet ./alone/... "${packages[@]}"
+if part others; then matrix sqlite "" ./matrix/modernc ./matrix/mattn ./matrix/ncruces; fi
+if part postgres && [ -n "${PG_GIS_URL:-}" ]; then matrix postgres "$REYLO_TEST_PG" ./matrix/postgres; fi
+if part others && [ -n "${MYSQL_URL:-}" ]; then matrix mysql "${REYLO_TEST_MYSQL_9:-$REYLO_TEST_MYSQL}" ./matrix/mysql; fi
+if part others && [ -n "${SQLSERVER_URL:-}" ]; then matrix sqlserver "$REYLO_TEST_SQLSERVER" ./matrix/sqlserver; fi
+if part clickhouse && [ -n "${CLICKHOUSE_URL:-}" ]; then matrix clickhouse "$REYLO_TEST_CLICKHOUSE" ./matrix/clickhouse; fi
+for w in ${writers[@]+"${writers[@]}"}; do wait "$w"; done
+if [ ${#packages[@]} = 0 ]; then echo "run.sh: skipped $parts, its URL is unset"; exit 0; fi
+go vet ${built[@]+"${built[@]}"} "${packages[@]}"
 go test -count=1 "${packages[@]}"
 if [ -d pgdb ]; then go test -race -count=1 -run TestConcurrent ./pgcheck; fi
 # The oldest of each driver ../README.md names, and the newest pgvector-go that takes that pgx.

@@ -488,10 +488,15 @@ jobs:
   # none skipped. Every pull request runs it, since what the binary infers is what the code it writes reads.
   go:
     if: ${{ !github.event.repository.private }}
-    name: Generate and run Go
+    name: Generate and run Go (${{ matrix.part }})
     needs: binary
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Its generated code takes minutes to compile, so each part has a runner of its own (go/e2e/run.sh).
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [samples, postgres, clickhouse, others]
     services:
       postgres:
         image: pgvector/pgvector:pg18
@@ -584,17 +589,19 @@ jobs:
       - name: Fetch the JSON Schema Test Suite
         run: .github/scripts/json-schema-suite.sh
       - name: Test the generator
+        if: matrix.part == 'samples'
         working-directory: go
         run: |
           test -z "$(gofmt -l .)" || { gofmt -l .; echo "::error::gofmt would change these files"; exit 1; }
           go vet ./...
           go test ./...
       - name: Run the generated code on every dialect
-        run: REYLO_GO_E2E_ALL=1 go/e2e/run.sh
+        run: REYLO_GO_E2E_ALL=1 go/e2e/run.sh ${{ matrix.part }}
       # The launcher's own path to the engine, with none named: the release of its version, downloaded and
       # checked against that release's SHA256SUMS. A version's checks run before its release is published,
       # so until it is, internal/engine's tests are what check the download.
       - name: Download the module's engine
+        if: matrix.part == 'samples'
         working-directory: go
         run: |
           version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' internal/engine/engine.go)
