@@ -8,7 +8,7 @@ use crate::api::Scope;
 use crate::host::{as_str, Host, Lazy};
 use reylo_engine_core::host::as_bool;
 use serde_json::{json, Value};
-use sqlparser::ast::{Assignment, AssignmentTarget, DataType, DeclareAssignment, Expr, MergeAction, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Query, Select, SelectItem, Set, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableObject, UpdateTableFromKind, Visit, Visitor};
+use sqlparser::ast::{Assignment, AssignmentTarget, DataType, DeclareAssignment, Expr, MergeAction, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Query, Select, SelectItem, Set, SetExpr, SetOperator, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableObject, UpdateTableFromKind, Visit, Visitor};
 use sqlparser::tokenizer::Location;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -428,8 +428,28 @@ fn alone_at(statements: &[Statement]) -> HashSet<Location> {
     alone.locations
 }
 
-/// Each row a query's text writes, a SELECT's columns or one of VALUES', None for one with a wildcard.
-fn values_of<'a>(body: &'a SetExpr, rows: &mut Vec<Option<Vec<&'a Expr>>>) {
+/// A row a query's text writes, None for one with a wildcard.
+type Row<'a> = Option<Vec<&'a Expr>>;
+
+/// The rows of a query's that share their columns' types, in one set, but for the two sides of an INTERSECT
+/// or an EXCEPT where a query's are `compared` alone, each a set of its own.
+fn sets_of<'a>(body: &'a SetExpr, compared: bool, sets: &mut Vec<Vec<Row<'a>>>) {
+    match body {
+        SetExpr::Query(q) if compared => sets_of(&q.body, compared, sets),
+        SetExpr::SetOperation { op: SetOperator::Intersect | SetOperator::Except, left, right, .. } if compared => {
+            sets_of(left, compared, sets);
+            sets_of(right, compared, sets);
+        }
+        _ => {
+            let mut rows = Vec::new();
+            values_of(body, &mut rows);
+            sets.push(rows);
+        }
+    }
+}
+
+/// Each row a query's text writes, a SELECT's columns or one of VALUES'.
+fn values_of<'a>(body: &'a SetExpr, rows: &mut Vec<Row<'a>>) {
     match body {
         SetExpr::Query(q) => values_of(&q.body, rows),
         SetExpr::SetOperation { left, right, .. } => {
@@ -520,6 +540,9 @@ struct Flow {
     written: HashSet<Name>,
     /// Those in a value that shares its type with one computed from more than parameters and constants.
     shared: HashSet<Name>,
+    /// The queries of an EXISTS, outside any UNION, whose values go nowhere: an INTERSECT or an EXCEPT of
+    /// them compares two, as `=` does.
+    compared: HashSet<*const Query>,
     /// Each column of a WITH, a derived table or a SELECT … INTO by its name, with its table and a name in
     /// it, and those with no name here.
     columns: HashMap<String, Vec<(Option<String>, Part)>>,
@@ -569,6 +592,18 @@ impl Flow {
     fn counts(&self, (at, (_, name)): &(Location, Name)) -> bool {
         // A column's are read for what it is made of, standing alone or not.
         !(name.starts_with('@') && self.alone.contains(at))
+    }
+
+    fn compare(&mut self, q: &Query) {
+        self.compared.insert(std::ptr::from_ref(q));
+        let mut bodies = vec![q.body.as_ref()];
+        while let Some(body) = bodies.pop() {
+            match body {
+                SetExpr::Query(q) => self.compare(q),
+                SetExpr::SetOperation { op: SetOperator::Intersect | SetOperator::Except, left, right, .. } => bodies.extend([left.as_ref(), right.as_ref()]),
+                _ => {}
+            }
+        }
     }
 
     /// `other` takes the type of `value`. A decimal's own digits always leave room for one before the point,
@@ -672,9 +707,9 @@ impl Visitor for Flow {
         for cte in q.with.iter().flat_map(|with| &with.cte_tables) {
             self.read(Some(&cte.alias.name.value.to_lowercase()), &cte.query.body, given(Some(&cte.alias)));
         }
-        let mut rows = Vec::new();
-        values_of(&q.body, &mut rows);
-        if rows.len() > 1 {
+        let mut sets = Vec::new();
+        sets_of(&q.body, self.compared.contains(&std::ptr::from_ref(q)), &mut sets);
+        for rows in sets.into_iter().filter(|rows| rows.len() > 1) {
             for at in 0..rows.iter().flatten().map(Vec::len).max().unwrap_or(0) {
                 self.share(&rows.iter().map(|row| row.as_ref()?.get(at).copied()).collect::<Vec<_>>());
             }
@@ -712,6 +747,9 @@ impl Visitor for Flow {
         }
         self.arithmetic += usize::from(matches!(e, Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, .. }));
         self.share(&one_type(e));
+        if let Expr::Exists { subquery, .. } = e {
+            self.compare(subquery);
+        }
         match e {
             Expr::BinaryOp { op: Multiply, .. } => self.products += 1,
             Expr::BinaryOp { op: Divide, right, .. } => self.multiplied.extend(self.names(right)),
@@ -1018,6 +1056,9 @@ mod tests {
         assert_eq!(shared("select id from (select id, at from t union all select :a, (:b)) q(id, at) where at = :c"), "a b");
         assert_eq!(shared("select t.id from t join (values (1, :a, at), (:b, :c, :d)) q(id, x, y) on t.at = q.x"), "d");
         assert_eq!(shared("select t.id from t join (select * from u union all select 1, :a) q on t.at = q.at"), "a");
+        // An EXISTS over an INTERSECT compares the two alone, and a UNION in one still gives both one type.
+        assert_eq!(shared("select id from t where exists ((select at intersect select :a) intersect select at) and exists (select at union all select :b except select :c)"), "b");
+        assert_eq!(shared("select id from t where exists (select at intersect select :a) and not exists ((select at except select :b)) and at in (select at from u intersect select :c)"), "c");
         // However far in, and through a column.
         assert_eq!(shared("select id from t where at = case when id = 0 then dateadd(day, 1, :a) else at end and at = isnull((select :b), at)"), "a b");
         assert_eq!(shared("with q as (select :a as x) select t.id from t join q on t.at = case when t.id = 0 then q.x else t.at end"), "a");
