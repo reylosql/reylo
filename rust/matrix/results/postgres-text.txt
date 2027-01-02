@@ -1,4 +1,4 @@
-1548 exact, 76 refused, 0 wrong, 27 writes of a value whose read is refused
+1536 exact, 88 refused, 0 wrong, 27 writes of a value whose read is refused
 
 refused | nummultirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, nested, nested_param, param
 refused | nummultirange | every value | grid_nummultirange_vs: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `vs::text`) or unnest it into a range array (as `array(select unnest(vs))`) | nested_record, nested_record_member
@@ -6,6 +6,8 @@ refused | nummultirange | every value | pair_nummultirange_v: sqlx cannot prepar
 refused | tstzmultirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, nested, nested_param, param
 refused | tstzmultirange | every value | grid_tstzmultirange_vs: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `vs::text`) or unnest it into a range array (as `array(select unnest(vs))`) | nested_record, nested_record_member
 refused | tstzmultirange | every value | pair_tstzmultirange_v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | record, record_member
+refused | interval | infinity | Postgres 16 and older store an interval of infinity as a finite one: write 'infinity'::interval in the statement | param, where, array_param, array, nested_param, nested
+refused | interval | -infinity | Postgres 16 and older store an interval of -infinity as a finite one: write '-infinity'::interval in the statement | param, where, array_param, array, nested_param, nested
 refused | numrange | empty | an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
 refused | numrange | empty | the JSON at v holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | numrange | empty | the JSON at v[0][0] holds "empty", which PgRange<String> can't: write it as text (`x::text`) to keep it | nested_json

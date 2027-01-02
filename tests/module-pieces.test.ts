@@ -161,7 +161,7 @@ test("Postgres: each type's reader and writer are the ones a query defined by ha
 const MYSQL = [
   ..."tinyint tinyint(1) smallint int bigint float double decimal varchar char text varbinary blob date datetime timestamp time json set".split(" ").map((name) => my(name)),
   my("bit", 1), my("bit", 8), my("bit", 64), my("bit"), oneOf({ kind: "boolean" }, my("bit", 8)), oneOf({ kind: "boolean" }, my("bit")), oneOf(my("datetime"), my("timestamp")), oneOf(my("int"), my("varchar")),
-  { kind: "integer", bits: 16, label: "year" } as EngineType, { kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" } as EngineType, enumOf("enum", ["a", "b"]),
+  { kind: "integer", bits: 16, label: "year" } as EngineType, { kind: "integer", bits: 64, unsigned: true, label: "bigint unsigned" } as EngineType, enumOf("enum", ["a", "b"]), enumOf("enum", ["", "b"]),
   { kind: "array", distinct: true, element: { type: { kind: "enum", type: { kind: "string" }, values: [{ value: "c" }, { value: "a" }] } }, label: "set" } as EngineType,
   { kind: "array", element: { type: { kind: "float", exponent_bits: 8, mantissa_bits: 23 } }, label: "vector" } as EngineType, { kind: "geometry", model: "planar", label: "geometry" } as EngineType, document, { kind: "unknown" } as EngineType, { kind: "never" } as EngineType, oneOf(my("datetime"), my("date")),
 ];

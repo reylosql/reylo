@@ -1928,8 +1928,8 @@ test("mysql: an error of mariadb's execute() is the driver's own and the stateme
   const conn = mariadbPool((sql) => (calls.push(`execute ${sql}`), sql.startsWith("call") ? Promise.reject(signalled) : []), (sql) => (calls.push(`query ${sql}`), []));
   await execute(conn, { dialect: "mysql", sql: "select errors from builds", params: [], source: "queries/list-errors.sql", sqlcommenter: true }, {});
   await assert.rejects(execute(conn, { dialect: "mysql", sql: "call writes_then_signals()", params: [] }, {}) as Promise<unknown>, (e) => e === signalled);
-  await execute(conn, { dialect: "mysql", sql: "select :n as n", params: ["n"] }, { n: 1 });
-  assert.deepEqual(calls, ["execute select errors from builds /*file='queries%2Flist-errors.sql'*/", "execute call writes_then_signals()", "execute select ? as n"]);
+  await execute(conn, { dialect: "mysql", sql: "select :n as next", params: ["n"] }, { n: 1 });
+  assert.deepEqual(calls, ["execute select errors from builds /*file='queries%2Flist-errors.sql'*/", "execute call writes_then_signals()", "execute select ? as next"]);
 });
 
 test("mysql: through mariadb's execute(), a row of objects keeps its value of a name as the last column of that name gave it, whatever an earlier column of that name was", async () => {
@@ -2017,7 +2017,7 @@ test("mysql: mariadb's callback API answers through the callback, and its errors
     return { on() {} };
   };
   const conn = { batch: () => ({}), query: () => assert.fail("query() ran a statement"), execute: answer };
-  assert.deepEqual(await execute(conn as never, my, { id: 1, name: "ada" }), [{ sql: "select ? as id, ? as name, ? as again" }]);
+  assert.deepEqual(await execute(conn as never, { dialect: "mysql", sql: "select :id as id, :name as theirs", params: ["id", "name"] }, { id: 1, name: "ada" }), [{ sql: "select ? as id, ? as theirs" }]);
   await assert.rejects(() => execute(conn as never, { dialect: "mysql", sql: "insert into t values (:a)", params: ["a"] }, { a: 1 }) as Promise<unknown>, (e) => e === failure);
 });
 

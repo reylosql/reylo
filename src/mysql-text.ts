@@ -15,7 +15,7 @@
 // A character outside ASCII is written only where both the driver and the session take the text as
 // UTF-8, whose bytes for one are never a quote's or a backslash's: SJIS writes ¥ as 0x5c, and
 // Node's latin1 keeps a character's low byte.
-import { answer, isMariadb, isMysql2, isPool, MARIADB, mariadbOptions, mariadbRows, MYSQL2, mysql2Rows, promised, settings } from "./drivers-mysql.ts";
+import { answer, isMariadb, isMysql2, isPool, MARIADB, mariadbOptions, mariadbRows, MYSQL2, mysql2Rows, promised, settings, WRITTEN } from "./drivers-mysql.ts";
 import type { AnyClient, Marks } from "./definition.ts";
 import { inlined, refuse, typedLiteral, type Typed } from "./mysql-literals.ts";
 import { sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
@@ -118,8 +118,6 @@ const onMysql2 = (m: AnyClient) => ({
   ask: async (conn: AnyClient, sql: string) => (await conn.query({ sql, ...MYSQL2, ...PLAIN, typeCast: true }))[0][0],
 });
 
-/** Of a query's options: the statement as it was before its values went into it, for a log. */
-export const WRITTEN: unique symbol = Symbol("reylo.written");
 /** `answer`, whose error names the statement as it was before its values went into it: an app logs `error.sql`. */
 const asWritten = (answer: Promise<any>, sql: string, text: string): Promise<any> =>
   answer.catch((error) => {

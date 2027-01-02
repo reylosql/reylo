@@ -2,9 +2,9 @@
 import { adapt, type Kind } from "../adapter.ts";
 import type { AsyncTransaction } from "../adapter-types.ts";
 import type { AnyClient } from "../definition.ts";
-import { mariadb } from "../drivers-mysql.ts";
+import { mariadb, mariadbText } from "../drivers-mysql.ts";
 import { mariadbKind } from "../mysql-kind.ts";
-import { sent, type Driver } from "../statement.ts";
+import type { Driver } from "../statement.ts";
 
 /** A `mariadb` pool or connection, from `mariadb` or `mariadb/callback`. */
 export type Client = { query(...args: any[]): unknown; batch(...args: any[]): unknown; escapeId(id: string): string };
@@ -22,12 +22,12 @@ const driver: Driver<"mysql"> = {
       const key = held(c);
       let texts = ran.get(key);
       if (!texts || texts.size > 255) ran.set(key, (texts = new Set()));
-      texts.add(sent(q, bound.text));
+      texts.add(mariadbText(q, bound));
     }
   },
 };
 /** mariadb sends a statement it holds prepared at once, and any other's EXECUTE only when its PREPARE answers, so that a later one could overtake it. */
-const kind: Kind = { ...mariadbKind(driver), serial: (c, q, bound) => !ran.get(held(c))?.has(sent(q, bound.text)) };
+const kind: Kind = { ...mariadbKind(driver), serial: (c, q, bound) => !ran.get(held(c))?.has(mariadbText(q, bound)) };
 
 /** Reylo on a `mariadb` pool or connection. */
 export interface Reylo extends AsyncTransaction<"mysql"> {}
